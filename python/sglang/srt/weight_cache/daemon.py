@@ -369,6 +369,7 @@ class WeightCacheDaemon:
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
         if reason := weight_cache_incompatibility(
+            target_only_ipc=True,
             speculative_algorithm=get_spec().speculative_algorithm,
             elastic_ep_backend=get_exec().moe.elastic_ep_backend,
             enable_eplb=bool(get_exec().moe.enable_eplb),

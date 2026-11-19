@@ -305,6 +305,7 @@ def handle_load_format(server_args: Any):
             speculative_algorithm=cfg.speculative_algorithm,
             elastic_ep_backend=cfg.elastic_ep_backend,
             enable_eplb=bool(cfg.enable_eplb),
+            target_only_ipc=True,
         )
         if reason is not None:
             raise ValueError(reason)

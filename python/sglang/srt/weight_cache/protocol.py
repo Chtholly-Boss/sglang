@@ -291,6 +291,7 @@ def _code_versions() -> str:
 
 def weight_cache_incompatibility(
     *,
+    target_only_ipc: bool = False,
     speculative_algorithm: Optional[str] = None,
     elastic_ep_backend: Optional[str] = None,
     enable_eplb: bool = False,
@@ -301,7 +302,21 @@ def weight_cache_incompatibility(
     cache daemon, and ``snapshot_support()`` so these launch-level checks stay
     in one place.
     """
-    if speculative_algorithm is not None:
+    if target_only_ipc and speculative_algorithm not in (
+        None,
+        "EAGLE",
+        "EAGLE3",
+        "DSPARK",
+        "DFLASH",
+        "STANDALONE",
+        "NGRAM",
+    ):
+        return (
+            "--weight-cache-mode supports speculative decoding with EAGLE, EAGLE3, "
+            f"DSPARK, DFLASH, STANDALONE and NGRAM only (got {speculative_algorithm}). "
+            "Set --weight-cache-mode off to use this speculative algorithm."
+        )
+    if not target_only_ipc and speculative_algorithm is not None:
         return (
             "--weight-cache-mode is not supported together with speculative "
             "decoding (--speculative-algorithm): the weight cache daemon does "
