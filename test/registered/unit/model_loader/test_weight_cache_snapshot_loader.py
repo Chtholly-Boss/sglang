@@ -3,6 +3,7 @@
 import ast
 import contextlib
 import inspect
+import json
 import os
 import unittest
 from types import SimpleNamespace
@@ -1521,7 +1522,6 @@ class TestSnapshotLoader(CustomTestCase):
         from sglang.srt.server_args import ServerArgs
 
         for kwargs, pattern in (
-            ({"speculative_algorithm": "EAGLE"}, "speculative"),
             ({"elastic_ep_backend": "mooncake"}, "elastic EP"),
             ({"enable_eplb": True}, "--enable-eplb"),
         ):
@@ -1537,6 +1537,31 @@ class TestSnapshotLoader(CustomTestCase):
                 self.assertRegex(expected, pattern)
                 with get_context().override_server_args(**kwargs):
                     self.assertEqual(config.snapshot_support(_spec()), expected)
+
+    def test_speculative_target_ipc_keeps_snapshot_loads_conservative(self):
+        from sglang.srt.arg_groups.model_path_hook import handle_load_format
+        from sglang.srt.server_args import ServerArgs
+
+        for algorithm, extra_config, supported in (
+            ("EAGLE", {}, True),
+            ("DSPARK", {"dsv41_weight_cache": True}, True),
+            ("EAGLE", {"dsv41_weight_cache": True}, False),
+        ):
+            opts = dict(
+                speculative_algorithm=algorithm,
+                model_loader_extra_config=json.dumps(extra_config),
+            )
+            with self.subTest(algorithm=algorithm, extra_config=extra_config):
+                args = ServerArgs(
+                    model_path="dummy", weight_cache_mode="client", **opts
+                )
+                if supported:
+                    handle_load_format(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, "DSPARK only"):
+                        handle_load_format(args)
+                with get_context().override_server_args(**opts):
+                    self.assertIn("speculative", config.snapshot_support(_spec()))
 
     def test_only_a_direct_checkpoint_load_may_publish(self):
         require = config.require_checkpoint_loader

@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    publish_role,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -371,6 +372,14 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    if publish_role() == "weight_cache_daemon":
+        from sglang.srt.weight_cache.model_state import (
+            constructor_schema,
+            recovery_enabled,
+        )
+
+        if recovery_enabled(load_config.model_loader_extra_config):
+            model._weight_cache_constructor_schema = constructor_schema(model)
     return model
 
 
@@ -443,7 +452,19 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
+    allowed_keys = {
+        "enable_multithread_load",
+        "num_threads",
+        "dsv41_weight_cache",
+        "dsv41_host_table_backend",
+    }
+    from sglang.srt.weight_cache.model_state import host_table_backend
+
+    host_table_backend(extra_config)
+    if "dsv41_weight_cache" in extra_config and not isinstance(
+        extra_config["dsv41_weight_cache"], bool
+    ):
+        raise ValueError("dsv41_weight_cache must be a boolean")
     if load_format in (
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,

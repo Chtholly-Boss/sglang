@@ -48,7 +48,6 @@ import socket
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import msgspec
 import torch
 import torch.distributed as dist
 
@@ -342,18 +341,13 @@ class WeightCacheDaemon:
         )
 
         from sglang.srt.layers.moe import initialize_moe_config
-        from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
-        from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
-        from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 
         from .config import build_load_spec, path_checkpoint_id
 
         # Weight post-processing reads these process-wide kernel choices (such as
         # the AITER expert shuffle), so set them as the scheduler does before loading.
         initialize_moe_config()
-        initialize_fp8_gemm_config()
-        initialize_fp4_gemm_config()
-        initialize_bf16_gemm_config()
+        _initialize_gemm_configs()
 
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
@@ -369,7 +363,9 @@ class WeightCacheDaemon:
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
         if reason := weight_cache_incompatibility(
+            target_only_ipc=True,
             speculative_algorithm=get_spec().speculative_algorithm,
+            model_loader_extra_config=self.model_loader_extra_config,
             elastic_ep_backend=get_exec().moe.elastic_ep_backend,
             enable_eplb=bool(get_exec().moe.enable_eplb),
         ):
@@ -383,12 +379,16 @@ class WeightCacheDaemon:
         # hf_config.quantization_config (e.g. via process_weights_after_loading),
         # which would produce a different hash than what the engine computes
         # from the original config.
-        self.config = msgspec.to_builtins(
+        from .model_state import cache_config
+
+        self.config = cache_config(
             build_load_spec(
                 model_config,
                 checkpoint_id=path_checkpoint_id(),
                 device=torch.device(current_platform.device_type, self.gpu_id),
-            )
+            ),
+            model_config,
+            self.model_loader_extra_config,
         )
 
         current_platform.empty_cache()
@@ -517,10 +517,30 @@ class WeightCacheDaemon:
         # for inference, e.g. rotary embedding cos_sin_cache)
         state_tensors.update(
             (name, (buf.data, False))
-            for name, buf in self.model.named_buffers()
+            for name, buf in self.model.named_buffers(remove_duplicate=False)
             if name not in state_dict_names
         )
         non_persistent_count = len(state_tensors) - len(state_dict_names)
+        manifest = None
+        if getattr(self, "config", None) and self.config.get("model_state_contract"):
+            from .model_state import export_model_state, host_table_exports
+
+            if self.transport_name == VMM_FD_BACKEND and any(
+                getattr(module, "_mega_moe_weights_localized", False)
+                for module in self.model.modules()
+            ):
+                raise ValueError(
+                    "vmm_fd cannot retain MegaMoE locality-domain allocations; "
+                    "set SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE=0."
+                )
+            manifest = export_model_state(
+                self.model, state_tensors, self.model._weight_cache_constructor_schema
+            )
+            host_entries, host_fds = host_table_exports(self.model, state_tensors)
+            if host_entries:
+                self.transport_backend.configure_host_table_exports(
+                    host_entries, host_fds
+                )
 
         if self.transport_name == VMM_FD_BACKEND:
             # Packing consumes detached storage aliases. The daemon never runs
@@ -535,6 +555,10 @@ class WeightCacheDaemon:
             _ROPE_DICT.clear()
             gc.collect()
         self.state_entries = self.transport_backend.prepare_export(state_tensors)
+        if manifest is not None:
+            from .model_state import STATE_ENTRY
+
+            self.state_entries[STATE_ENTRY] = {"model_state": manifest}
         if preserve_aiter_shuffle:
             for name, entry in self.state_entries.items():
                 if param_flags.get(name):
@@ -1022,10 +1046,25 @@ def launch_weight_cache_daemons(
         )
 
 
-if __name__ == "__main__":
-    worker_parser = argparse.ArgumentParser(add_help=False)
+def _initialize_gemm_configs():
+    from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
+    from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
+    from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+
+    initialize_fp8_gemm_config()
+    initialize_fp4_gemm_config()
+    initialize_bf16_gemm_config()
+
+
+def _parse_worker_cli_args(argv=None):
+    # --tp is a server alias, never an abbreviation of the worker's --tp-rank.
+    worker_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
-    worker_ns, server_argv = worker_parser.parse_known_args()
+    return worker_parser.parse_known_args(argv)
+
+
+if __name__ == "__main__":
+    worker_ns, server_argv = _parse_worker_cli_args()
 
     from sglang.srt.server_args import prepare_server_args
 

@@ -13,13 +13,14 @@ import signal
 import stat
 import threading
 import time
+from collections import Counter
 from typing import List, Optional
 
-import msgspec
 import torch
 import torch.nn as nn
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.model_loader.loader import (
     BaseModelLoader,
     _initialize_model,
@@ -91,6 +92,45 @@ def _daemon_alive(pid: int) -> bool:
 _LOADED_MODEL_TRANSPORTS: List[WeightCacheTransportBackend] = []
 
 
+def privatize_ipc_parameter(model: nn.Module, parameter: nn.Parameter) -> None:
+    """Copy a shared parameter before a startup write, preserving its identity.
+
+    Call before any runtime consumer retains the storage address. Separate
+    tensor views cannot follow a storage replacement and are rejected.
+    """
+    imported = getattr(model, "_ipc_imported_tensors", ())
+    if not imported:
+        return
+
+    storage = parameter.untyped_storage()
+    if not any(t.untyped_storage()._cdata == storage._cdata for t in imported):
+        return
+
+    if not parameter.is_contiguous() or parameter.nbytes != storage.nbytes():
+        raise RuntimeError("Expected a contiguous IPC parameter covering its storage")
+
+    alias = _find_direct_storage_alias(model, parameter)
+    if alias is not None:
+        raise RuntimeError(f"Cannot privatize IPC parameter shared with {alias}")
+
+    parameter.data = parameter.detach().clone()
+
+
+def _find_direct_storage_alias(model: nn.Module, parameter: nn.Parameter) -> str | None:
+    storage_id = parameter.untyped_storage()._cdata
+    for path, module in model.named_modules():
+        for attrs in (module._parameters, module._buffers, vars(module)):
+            for name, tensor in attrs.items():
+                if (
+                    tensor is not parameter
+                    and isinstance(tensor, torch.Tensor)
+                    and tensor.layout == torch.strided
+                    and tensor.untyped_storage()._cdata == storage_id
+                ):
+                    return f"{path}.{name}" if path else name
+    return None
+
+
 class WeightCacheModelLoader(BaseModelLoader):
     """Load model weights from a Weight Cache Daemon through the transport the
     daemon serves: CUDA IPC handles (torch_ipc) or CUDA VMM allocations passed
@@ -155,6 +195,10 @@ class WeightCacheModelLoader(BaseModelLoader):
         # it applies regardless of whether the daemon is reachable.
         quant_method, engine_quant_config = resolve_cache_quantization(model_config)
         check_ipc_quant_support(quant_method, engine_quant_config, where="client")
+
+        from .model_state import model_state_contract
+
+        model_state_contract(model_config, self.load_config.model_loader_extra_config)
 
         # Try to fetch state from daemon
         cache_data = self._fetch_from_cache(model_config, device_config)
@@ -327,7 +371,15 @@ class WeightCacheModelLoader(BaseModelLoader):
             )
 
     @staticmethod
-    def _set_module_tensor(model, name, tensor, is_param=True, *, aiter_shuffled=False):
+    def _set_module_tensor(
+        model,
+        name,
+        tensor,
+        is_param=True,
+        *,
+        aiter_shuffled=False,
+        preserve_param_attrs=False,
+    ):
         """Replace or register a parameter/buffer in the model by its full dotted name.
 
         This is necessary because setting param.data on a meta-device tensor
@@ -348,7 +400,14 @@ class WeightCacheModelLoader(BaseModelLoader):
             # requires_grad=False: the memory is shared with the daemon and must
             # be treated as read-only, and SGLang is inference-only, so autograd
             # must never write into it.
-            new_param = nn.Parameter(tensor, requires_grad=False)
+            new_param = (
+                tensor
+                if isinstance(tensor, nn.Parameter)
+                else nn.Parameter(tensor, requires_grad=False)
+            )
+            old_param = obj._parameters.get(leaf_name)
+            if preserve_param_attrs and old_param is not None:
+                new_param.__dict__.update(old_param.__dict__)
             if aiter_shuffled:
                 new_param.is_shuffled = True
             setattr(obj, leaf_name, new_param)
@@ -400,14 +459,49 @@ class WeightCacheModelLoader(BaseModelLoader):
         # remove_duplicate=False mirrors the daemon's export (which keys tied
         # weights under every name) so a tied parameter is recognized under all
         # of its names here too.
+        from .model_state import (
+            STATE_ENTRY,
+            TENSOR_PREFIX,
+            model_state_contract,
+            validate_constructor_schema,
+            validate_model_state,
+        )
+
+        state_entry = entries.get(STATE_ENTRY)
+        manifest = state_entry["model_state"] if state_entry else None
+        contract = model_state_contract(
+            model_config, self.load_config.model_loader_extra_config
+        )
+        if bool(manifest) != bool(contract):
+            raise ValueError("IPC cache is missing the required model post-load state")
+        if manifest is not None:
+            validate_model_state(model, manifest)
+            validate_constructor_schema(model, manifest)
+            expected = set(manifest["schema"]) | set(manifest["extras"]) | {STATE_ENTRY}
+            if set(entries) != expected:
+                raise ValueError(
+                    "V4.1 IPC exported tensor set does not match its manifest"
+                )
+
         existing_params = {
             name: param
             for name, param in model.named_parameters(remove_duplicate=False)
         }
-        existing_buffers = {name: buf for name, buf in model.named_buffers()}
+        existing_buffers = {
+            name: buf for name, buf in model.named_buffers(remove_duplicate=False)
+        }
         existing_names = set(existing_params) | set(existing_buffers)
+        tied_ids = {
+            key
+            for key, count in Counter(map(id, existing_params.values())).items()
+            if count > 1
+        }
+        attached_ties = {}
+        tied_slots = {}
+        manifest_ties = {}
 
         imported_refs = []
+        extra_tensors = {}
         imported_count = 0
         mismatched = []
         new_params_count = 0
@@ -422,8 +516,37 @@ class WeightCacheModelLoader(BaseModelLoader):
         # This ensures post-quantization parameters (weight_scale, etc.)
         # that were created by process_weights_after_loading are also mapped.
         for name, entry in entries.items():
+            if name == STATE_ENTRY:
+                continue
             imported_tensor = self._transport_backend.import_tensor(entry)
+            if (
+                manifest is not None
+                and list(imported_tensor.stride()) != manifest["strides"][name]
+            ):
+                raise ValueError(f"V4.1 IPC tensor stride mismatch: {name}")
             is_param = entry.get("is_param", True)
+            if name.startswith(TENSOR_PREFIX):
+                if manifest is None:
+                    raise ValueError("Unexpected model-state tensor in IPC cache")
+                shape, dtype = manifest["extras"][name]
+                if (
+                    list(imported_tensor.shape) != shape
+                    or str(imported_tensor.dtype) != dtype
+                ):
+                    raise ValueError(f"V4.1 IPC derived tensor schema mismatch: {name}")
+                extra_tensors[name] = imported_tensor
+                imported_refs.append(imported_tensor)
+                continue
+            if manifest is not None:
+                shape, dtype, kind = manifest["schema"][name]
+                if (
+                    list(imported_tensor.shape) != shape
+                    or str(imported_tensor.dtype) != dtype
+                    or is_param != kind
+                ):
+                    raise ValueError(
+                        f"V4.1 IPC processed tensor schema mismatch: {name}"
+                    )
 
             if name in existing_names:
                 # Existing parameter/buffer — validate shape/dtype
@@ -431,7 +554,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                     ref_param = existing_params[name]
                 else:
                     ref_param = existing_buffers[name]
-                if (
+                if manifest is None and (
                     imported_tensor.shape != ref_param.shape
                     or imported_tensor.dtype != ref_param.dtype
                 ):
@@ -443,18 +566,60 @@ class WeightCacheModelLoader(BaseModelLoader):
                     continue
 
             # Replace or register the tensor in the model
+            tensor = imported_tensor
+            original_id = id(existing_params.get(name))
+            if original_id in tied_ids:
+                # A single module slot cannot represent different storage
+                # views, even if state_dict names reach it via different paths.
+                key = (
+                    original_id,
+                    tensor.untyped_storage()._cdata,
+                    tensor.storage_offset(),
+                    tensor.shape,
+                    tensor.stride(),
+                    tensor.dtype,
+                )
+                if manifest is not None:
+                    # The V4.1 constructor describes ties across distinct modules too.
+                    first_name, first_key = manifest_ties.setdefault(
+                        original_id, (name, key)
+                    )
+                    if not is_param or first_key != key:
+                        raise ValueError(
+                            f"V4.1 IPC tied parameter view mismatch: {name} ({first_name})"
+                        )
+                module_path, _, leaf = name.rpartition(".")
+                slot = (id(model.get_submodule(module_path)), leaf)
+                first_name, first_key, first_is_param = tied_slots.setdefault(
+                    slot, (name, key, is_param)
+                )
+                if (key, is_param) != (first_key, first_is_param):
+                    raise RuntimeError(
+                        f"[WeightCacheModelLoader] Conflicting entries for the same parameter "
+                        f"slot: {first_name!r} and {name!r}"
+                    )
+                if is_param:
+                    if key not in attached_ties:
+                        attached_ties[key] = nn.Parameter(tensor, requires_grad=False)
+                    tensor = attached_ties[key]
             self._set_module_tensor(
                 model,
                 name,
-                imported_tensor,
+                tensor,
                 is_param=is_param,
                 aiter_shuffled=entry.get("aiter_shuffled") is True,
+                preserve_param_attrs=manifest is not None,
             )
             imported_refs.append(imported_tensor)
             imported_count += 1
 
             if name not in existing_names:
                 new_params_count += 1
+
+        if manifest is not None and any(
+            "host_table" in entry for entry in entries.values()
+        ):
+            self._transport_backend.bind_host_tables(model, entries)
 
         if mismatched:
             raise RuntimeError(
@@ -502,6 +667,18 @@ class WeightCacheModelLoader(BaseModelLoader):
                 f"  buffers: {still_on_meta_buffers[:10]}"
                 f"{'...' if len(still_on_meta_buffers) > 10 else ''}"
             )
+
+        if manifest is not None:
+            from .model_state import restore_model_state
+
+            restore_model_state(model, manifest, extra_tensors)
+
+        # The daemon exported the post-load scale tensors. Recover their
+        # process-local scalar copies without preparing the shared scales again.
+        for module in model.modules():
+            if isinstance(getattr(module, "quant_method", None), BaseKVCacheMethod):
+                module.k_scale_float = module.k_scale.item()
+                module.v_scale_float = module.v_scale.item()
 
         map_elapsed = time.perf_counter() - map_tic
 
@@ -595,7 +772,11 @@ class WeightCacheModelLoader(BaseModelLoader):
                 f"dtype={spec.dtype}"
             )
 
-            engine_config = msgspec.to_builtins(spec)
+            from .model_state import cache_config
+
+            engine_config = cache_config(
+                spec, model_config, self.load_config.model_loader_extra_config
+            )
             send_msg(
                 sock,
                 {
