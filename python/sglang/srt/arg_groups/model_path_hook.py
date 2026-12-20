@@ -303,6 +303,7 @@ def handle_load_format(server_args: Any):
 
         reason = weight_cache_incompatibility(
             speculative_algorithm=cfg.speculative_algorithm,
+            model_loader_extra_config=cfg.model_loader_extra_config,
             elastic_ep_backend=cfg.elastic_ep_backend,
             enable_eplb=bool(cfg.enable_eplb),
             target_only_ipc=True,

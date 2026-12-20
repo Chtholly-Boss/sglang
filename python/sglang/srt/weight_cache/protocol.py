@@ -293,6 +293,7 @@ def weight_cache_incompatibility(
     *,
     target_only_ipc: bool = False,
     speculative_algorithm: Optional[str] = None,
+    model_loader_extra_config=None,
     elastic_ep_backend: Optional[str] = None,
     enable_eplb: bool = False,
 ) -> Optional[str]:
@@ -316,6 +317,11 @@ def weight_cache_incompatibility(
             f"DSPARK, DFLASH, STANDALONE and NGRAM only (got {speculative_algorithm}). "
             "Set --weight-cache-mode off to use this speculative algorithm."
         )
+    if target_only_ipc and speculative_algorithm not in (None, "DSPARK"):
+        from .model_state import recovery_enabled
+
+        if recovery_enabled(model_loader_extra_config):
+            return "DeepSeek V4.1 weight-cache recovery supports DSPARK only."
     if not target_only_ipc and speculative_algorithm is not None:
         return (
             "--weight-cache-mode is not supported together with speculative "

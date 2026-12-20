@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import array
 import logging
+import math
 import os
 import socket
 import struct
@@ -18,6 +19,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import MultiprocessingSerializer, is_hip, is_npu
 from sglang.srt.utils.device import tensor_from_pointer
 
+from .model_state import STATE_ENTRY
 from .protocol import UnsupportedQuantForIPCError, send_msg
 from .schema import SnapshotManifest, StorageMeta
 from .vmm_driver import CudaVmmDriver, HipVmmDriver
@@ -59,8 +61,10 @@ def _send_fd(sock: socket.socket, fd: int, index: int) -> None:
     sent = sock.sendmsg(
         [payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds.tobytes())]
     )
-    if sent != len(payload):
-        raise RuntimeError(f"sendmsg sent {sent} bytes, expected {len(payload)}")
+    if sent <= 0:
+        raise RuntimeError("sendmsg failed to send the FD header")
+    if sent < len(payload):
+        sock.sendall(payload[sent:])
 
 
 def _recv_fd(sock: socket.socket) -> Tuple[int, int]:
@@ -210,6 +214,137 @@ class WeightTransport(ABC):
 class WeightCacheTransportBackend(ABC):
     name: str
 
+    def __init__(self):
+        self._host_entries = {}
+        self._host_export_fds = []
+        self._host_received_fds = {}
+        self._host_descriptors = {}
+        self._host_tables = {}
+
+    def configure_host_table_exports(self, entries, fds):
+        # VMM releases the model before packing GPU storages. Own these
+        # descriptors independently through every client attachment.
+        copies = []
+        try:
+            for fd in fds:
+                copies.append(os.dup(fd))
+        except BaseException:
+            for fd in copies:
+                os.close(fd)
+            raise
+        self._host_entries = entries
+        self._host_export_fds = copies
+
+    def _receive_host_tables(self, sock: socket.socket, result: Dict[str, Any]) -> None:
+        count = result.get("host_table_count", 0)
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid host table FD count")
+        descriptors = {}
+        for name, entry in result.get("entries", {}).items():
+            desc = entry.get("host_table")
+            if desc is None:
+                continue
+            index = desc["index"]
+            if (
+                type(index) is not int
+                or not 0 <= index < count
+                or desc["layout"] not in ("shared", "per_rank")
+                or type(desc["nbytes"]) is not int
+                or desc["nbytes"] <= 0
+                or desc.get("backend", "memfd") not in ("memfd", "cuda_vmm")
+                or name not in (desc["module"] + ".weight", desc["module"] + ".scale")
+            ):
+                raise ValueError("Invalid host table descriptor")
+            if desc.get("backend") == "cuda_vmm" and (
+                type(desc.get("allocation_nbytes")) is not int
+                or desc["allocation_nbytes"] < desc["nbytes"]
+                or type(desc.get("numa_id")) is not int
+                or desc["numa_id"] < 0
+            ):
+                raise ValueError("Invalid CUDA host VMM descriptor")
+            if index in descriptors and descriptors[index] != desc:
+                raise ValueError("Conflicting host table descriptors")
+            descriptors[index] = desc
+        if set(descriptors) != set(range(count)):
+            raise ValueError("Host table descriptor/FD count mismatch")
+        received = {}
+        try:
+            for expected in range(count):
+                index, fd = _recv_fd(sock)
+                received[expected] = fd
+                if index != expected or (
+                    descriptors[expected].get("backend", "memfd") == "memfd"
+                    and os.fstat(fd).st_size != descriptors[expected]["nbytes"]
+                ):
+                    raise ValueError("Host table FD index/size mismatch")
+            self._host_received_fds = received
+            self._host_descriptors = descriptors
+        except Exception:
+            for fd in received.values():
+                os.close(fd)
+            raise
+
+    def _import_host_tensor(self, entry):
+        from sglang.srt.layers.engram import _HostTable
+
+        desc = entry["host_table"]
+        index = desc["index"]
+        if self._host_descriptors.get(index) != desc:
+            raise ValueError("Host table tensor descriptor mismatch")
+        shape, offset = entry["shape"], entry["host_offset"]
+        dtype = getattr(torch, entry["dtype"])
+        itemsize = torch.empty((), dtype=dtype, device="cpu").element_size()
+        if (
+            any(type(n) is not int or n < 0 for n in shape)
+            or type(offset) is not int
+            or offset < 0
+            or offset % itemsize
+        ):
+            raise ValueError("Invalid host table tensor shape/offset")
+        size = math.prod(shape) * itemsize
+        if offset + size > desc["nbytes"]:
+            raise ValueError("Host table tensor exceeds its backing")
+        if index not in self._host_tables:
+            fd = self._host_received_fds.pop(index)
+            if desc.get("backend", "memfd") == "cuda_vmm":
+                self._host_tables[index] = _HostTable.from_vmm_fd(
+                    desc["layout"],
+                    desc["nbytes"],
+                    fd,
+                    desc["allocation_nbytes"],
+                    desc["numa_id"],
+                )
+            else:
+                self._host_tables[index] = _HostTable.from_fd(
+                    desc["layout"], desc["nbytes"], fd
+                )
+        return (
+            self._host_tables[index]
+            .bytes.narrow(0, offset, size)
+            .view(dtype)
+            .view(shape)
+        )
+
+    def bind_host_tables(self, model, entries):
+        for index, table in self._host_tables.items():
+            desc = self._host_descriptors[index]
+            module = model.get_submodule(desc["module"])
+            if module.host_table is not None:
+                raise ValueError("Client allocated a host table before IPC recovery")
+            weight = entries[desc["module"] + ".weight"]
+            scale = entries[desc["module"] + ".scale"]
+            if (
+                weight["host_offset"] != 0
+                or scale["host_offset"]
+                != module.weight.numel() * module.weight.element_size()
+            ):
+                raise ValueError("Host Engram weight/scale layout mismatch")
+            module.host_table = table
+            module._host_table_ptrs = (
+                table.device_ptr,
+                table.device_ptr + scale["host_offset"],
+            )
+
     @abstractmethod
     def prepare_export(
         self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
@@ -240,6 +375,17 @@ class WeightCacheTransportBackend(ABC):
 
     def close(self) -> None:
         """Release what the backend mapped or exported. Idempotent."""
+        for fd in self._host_received_fds.values():
+            os.close(fd)
+        self._host_received_fds.clear()
+        for fd in self._host_export_fds:
+            os.close(fd)
+        self._host_export_fds.clear()
+
+    def __del__(self):
+        # Imported GPU tensors may outlive this object. Only release host FDs.
+        if hasattr(self, "_host_received_fds"):
+            WeightCacheTransportBackend.close(self)
 
 
 def _check_npu_zero_copy(
@@ -277,6 +423,9 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
             _check_npu_zero_copy(state_tensors)
         entries: Dict[str, Dict[str, Any]] = {}
         for name, (tensor, is_param) in state_tensors.items():
+            if name in self._host_entries:
+                entries[name] = self._host_entries[name]
+                continue
             entries[name] = {
                 "handle": MultiprocessingSerializer.serialize(
                     tensor.data, output_str=True
@@ -305,15 +454,20 @@ class TorchIpcTransportBackend(WeightCacheTransportBackend):
                 "pid": pid,
                 "transport_backend": self.name,
                 "preloaded_weights_bytes": preloaded_weights_bytes,
+                "host_table_count": len(self._host_export_fds),
             },
         )
+        send_fds(conn, self._host_export_fds)
 
     def recv_fetch_state_response(
         self, sock: socket.socket, result: Dict[str, Any]
     ) -> Dict[str, Any]:
+        self._receive_host_tables(sock, result)
         return result
 
     def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        if "host_table" in entry:
+            return self._import_host_tensor(entry)
         return MultiprocessingSerializer.deserialize(entry["handle"])
 
 
@@ -345,6 +499,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         granularity: int = 0,
         max_alloc_bytes: int = VMM_FD_MAX_ALLOC_BYTES,
     ):
+        super().__init__()
         self._driver = HipVmmDriver() if is_hip() else CudaVmmDriver()
         # Daemon-side allocation parameters, filled in by for_export().
         self._device = device
@@ -395,6 +550,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         if self._reservation is not None:
             raise RuntimeError("vmm_fd state was already exported")
         tic = time.perf_counter()
+        for name in self._host_entries:
+            del state_tensors[name]
         plan = plan_vmm_pack(
             state_tensors,
             device=self._device,
@@ -403,7 +560,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
         state_tensors.clear()
         if not plan.alloc_sizes:
-            return plan.entries
+            return {**plan.entries, **self._host_entries}
         # Hand back what torch still caches (e.g. from the released model), so
         # that the free memory read here is what the first allocation can use.
         torch.cuda.empty_cache()
@@ -451,7 +608,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             self.exported_bytes / (1 << 30),
             time.perf_counter() - tic,
         )
-        return plan.entries
+        return {**plan.entries, **self._host_entries}
 
     def _log_pack_plan(self, plan, free_bytes: int) -> None:
         """Log the sizes ``plan`` will allocate and the free device memory,
@@ -525,11 +682,13 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             "transport_backend": self.name,
             "preloaded_weights_bytes": preloaded_weights_bytes,
             "allocation_sizes": list(self._alloc_sizes),
+            "host_table_count": len(self._host_export_fds),
         }
         fds = self._export_fds()
         try:
             send_msg(conn, response)
             send_fds(conn, fds)
+            send_fds(conn, self._host_export_fds)
         finally:
             for fd in fds:
                 os.close(fd)
@@ -540,9 +699,15 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         sizes = result.get("allocation_sizes")
         # Reject a bad layout before reading any fd. Closing the socket makes
         # the kernel drop the fds still queued on it.
-        validate_vmm_layout(result["entries"], sizes)
+        gpu_entries = {
+            name: entry
+            for name, entry in result["entries"].items()
+            if name != STATE_ENTRY and "host_table" not in entry
+        }
+        validate_vmm_layout(gpu_entries, sizes)
         fds = recv_fds(sock, len(sizes))
         try:
+            self._receive_host_tables(sock, result)
             self._map_imported(fds, sizes)
         finally:
             for fd in fds:
@@ -600,6 +765,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         )
 
     def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
+        if "host_table" in entry:
+            return self._import_host_tensor(entry)
         if self._reservation is None:
             raise RuntimeError("vmm_fd: no allocation is mapped")
         key = (entry["alloc_index"], entry["offset"], entry["storage_nbytes"])
@@ -617,6 +784,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         """Unmap every allocation and free the address range; the daemon also
         releases its allocation handles. Tensors built on these mappings must
         not be used afterwards."""
+        super().close()
         self._storages.clear()
         self._handles = []
         reservation, self._reservation = self._reservation, None

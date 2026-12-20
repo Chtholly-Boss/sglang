@@ -87,6 +87,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_serving,
+    publish_role,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
@@ -339,6 +340,53 @@ class EngramHasher(nn.Module):
     def from_config(
         cls, config, layout: EngramLayout, *, image_token_id: Optional[int] = None
     ) -> EngramHasher:
+        if (
+            torch.empty(0).device.type == "meta"
+            and get_model().weight_cache_mode != "off"
+        ):
+            # IPC supplies the already-built hash buffers and pad_id. Rebuilding
+            # the HF tokenizer map here would dominate a zero-copy restart.
+            result = cls.__new__(cls)
+            nn.Module.__init__(result)
+            result.max_ngram_size = layout.max_ngram_size
+            result.pad_id = 0  # replaced from the post-load manifest
+            result.image_token_id = image_token_id
+            result.history = None  # request state always belongs to this engine
+            result.pad_row = 0
+            result._cpu_hash_params = None
+            result.register_buffer(
+                "token_map",
+                torch.empty(config.vocab_size, dtype=torch.int64),
+                persistent=False,
+            )
+            result.register_buffer(
+                "multipliers",
+                torch.empty(
+                    len(layout.layer_ids), layout.max_ngram_size, dtype=torch.int64
+                ),
+                persistent=False,
+            )
+            result.register_buffer(
+                "primes",
+                torch.empty(
+                    len(layout.layer_ids),
+                    layout.max_ngram_size - 1,
+                    layout.n_heads,
+                    dtype=torch.int64,
+                ),
+                persistent=False,
+            )
+            result.register_buffer(
+                "offsets",
+                torch.empty(
+                    len(layout.layer_ids),
+                    (layout.max_ngram_size - 1) * layout.n_heads,
+                    dtype=torch.int64,
+                ),
+                persistent=False,
+            )
+            return result
+
         # The compressed token map is built with the HF normalizers, so the HF
         # tokenizer backend is used here whatever the serving backend is.
         tokenizer = get_tokenizer(
@@ -807,13 +855,30 @@ def _sorted_host_reads(device: int) -> bool:
     return err == driver.CUresult.CUDA_SUCCESS and uses_host_page_tables == 0
 
 
-def _registered_device_ptr(host_ptr: int) -> int:
+def _registered_device_ptr(host_ptr: int, *, imported: bool = False) -> int:
     """
     Address kernels must use for registered host memory.
-    UVA makes it the host address on CUDA; HIP may map it elsewhere.
+    CUDA UVA uses the host address for local tables. Resolve the mapping in the
+    importing CUDA context, or through HIP where the device address may differ.
     """
     if not _is_hip:
-        return host_ptr
+        if not imported:
+            return host_ptr
+        path = find_loaded_library("libcudart")
+        if path is None:
+            raise RuntimeError("libcudart is not loaded in the current process")
+        lib = ctypes.CDLL(path)
+        lib.cudaHostGetDevicePointer.restype = ctypes.c_int
+        lib.cudaHostGetDevicePointer.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+            ctypes.c_uint,
+        ]
+        device_ptr = ctypes.c_void_p()
+        err = lib.cudaHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
+        if err != 0 or not device_ptr.value:
+            raise RuntimeError(f"cudaHostGetDevicePointer failed: {err}")
+        return device_ptr.value
     device_ptr = ctypes.c_void_p()
     err = _hip_runtime().hipHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
     if err != 0 or not device_ptr.value:
@@ -825,18 +890,30 @@ class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
 
-    Lives for the whole process: the mapping, the memfd and the cudaHostRegister
-    pin are never released because the table is read by every forward.
+    Ordinary registered tables keep their process lifetime. Imported and VMM
+    mappings belong to the model and must outlive all tensor/kernel users.
     """
 
     def __init__(self, replication: str, nbytes: int, name: str, group):
+        from sglang.srt.weight_cache.model_state import host_table_backend
+
         self.replication = replication
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
+        self.backend = host_table_backend(get_model().model_loader_extra_config)
+        if self.backend == "cuda_vmm":
+            self._init_vmm()
+            return
+
         per_node = replication == EngramReplication.PER_NODE
-        if per_node:
-            self.fd = self._open_shared_fd(nbytes, name)
+        if per_node or publish_role() == "weight_cache_daemon":
+            if per_node:
+                self.fd = self._open_shared_fd(nbytes, name)
+            else:
+                # A shareable per-rank shard keeps its pages across worker restarts.
+                self.fd = os.memfd_create(name, os.MFD_CLOEXEC)
+                os.ftruncate(self.fd, nbytes)
             self.mm = mmap.mmap(
                 self.fd,
                 nbytes,
@@ -857,7 +934,8 @@ class _HostTable:
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
+            if self.fd is None:
+                _drop_page_cache_once("before pre-faulting the per-rank shard")
             np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
@@ -867,6 +945,144 @@ class _HostTable:
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+
+    @property
+    def layout(self) -> str:
+        # Stable wire names for Host Engram snapshots.
+        return (
+            "shared" if self.replication == EngramReplication.PER_NODE else "per_rank"
+        )
+
+    @staticmethod
+    def _replication_from_layout(layout: str) -> str:
+        return (
+            EngramReplication.PER_NODE if layout == "shared" else EngramReplication.NONE
+        )
+
+    def _init_vmm(self):
+        from multiprocessing.reduction import DupFd
+
+        from sglang.srt.weight_cache.host_vmm import HostVmmAllocation
+
+        if self.layout == "per_rank" or self.group.rank_in_group == 0:
+            self._vmm = HostVmmAllocation.create(self.nbytes)
+        if self.layout == "shared":
+            payload = None
+            if self.group.rank_in_group == 0:
+                payload = (
+                    self._vmm.allocation_nbytes,
+                    self._vmm.numa_id,
+                    [DupFd(self._vmm.fd) for _ in range(self.group.world_size - 1)],
+                )
+            allocation_nbytes, numa_id, handles = self.group.broadcast_object(
+                payload, src=0
+            )
+            if self.group.rank_in_group != 0:
+                fd = handles[self.group.rank_in_group - 1].detach()
+                self._vmm = HostVmmAllocation.from_fd(
+                    fd, self.nbytes, allocation_nbytes, numa_id
+                )
+            self.group.barrier()
+        self.fd = self._vmm.fd
+        self.bytes = self._vmm.bytes
+        self.device_ptr = self._vmm.device_ptr
+
+    @classmethod
+    def from_vmm_fd(cls, layout, nbytes, fd, allocation_nbytes, numa_id):
+        from sglang.srt.weight_cache.host_vmm import HostVmmAllocation
+
+        if layout not in ("shared", "per_rank"):
+            os.close(fd)
+            raise ValueError("Invalid host VMM layout")
+        result = cls.__new__(cls)
+        result.replication = cls._replication_from_layout(layout)
+        result.nbytes = nbytes
+        result.group, result.dirty, result.backend = None, False, "cuda_vmm"
+        result._vmm = HostVmmAllocation.from_fd(
+            fd, nbytes, allocation_nbytes, numa_id, gpu_view=True
+        )
+        result.fd = result._vmm.fd
+        result.bytes = result._vmm.bytes
+        result.device_ptr = result._vmm.device_ptr
+        return result
+
+    @classmethod
+    def from_fd(cls, layout: str, nbytes: int, fd: int):
+        """Adopt a daemon-owned table FD and register this process's mapping.
+
+        No page pre-fault, checkpoint copy, or huge-page collapse is performed.
+        FD ownership transfers to this object, including on registration failure.
+        """
+        if layout not in ("shared", "per_rank") or nbytes <= 0:
+            os.close(fd)
+            raise ValueError("Invalid imported Engram table layout/size")
+        result = cls.__new__(cls)
+        result.replication = cls._replication_from_layout(layout)
+        result.nbytes, result.fd = nbytes, fd
+        result.backend = "memfd"
+        result.group, result.dirty = None, False
+        result._ipc_registered = False
+        try:
+            if os.fstat(fd).st_size != nbytes:
+                raise ValueError("Engram memfd size does not match its descriptor")
+            result.mm = mmap.mmap(
+                fd,
+                nbytes,
+                flags=mmap.MAP_SHARED,
+                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+            )
+            result.bytes = torch.frombuffer(result.mm, dtype=torch.uint8)
+            tic = time.perf_counter()
+            err = torch.cuda.cudart().cudaHostRegister(
+                result.bytes.data_ptr(), nbytes, 0
+            )
+            if int(err) != 0:
+                raise RuntimeError(
+                    f"cudaHostRegister({nbytes} imported bytes) failed: {err}"
+                )
+            result._ipc_registered = True
+            result.device_ptr = _registered_device_ptr(
+                result.bytes.data_ptr(), imported=True
+            )
+            logger.info(
+                "Engram IPC host registration: layout=%s, bytes=%d, elapsed=%.3fs",
+                layout,
+                nbytes,
+                time.perf_counter() - tic,
+            )
+            return result
+        except Exception:
+            result.close_import()
+            raise
+
+    def close_import(self):
+        """Release a client registration after all kernel/tensor users retire."""
+        if getattr(self, "_vmm", None) is not None:
+            if hasattr(self, "bytes"):
+                del self.bytes
+            self._vmm.close()
+            self.fd = None
+            return
+        if getattr(self, "_ipc_registered", False):
+            torch.cuda.cudart().cudaHostUnregister(self.bytes.data_ptr())
+            self._ipc_registered = False
+        if hasattr(self, "bytes"):
+            del self.bytes
+        try:
+            if hasattr(self, "mm"):
+                self.mm.close()
+        finally:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+    def __del__(self):
+        # Ordinary loader tables keep their existing process-lifetime policy.
+        if hasattr(self, "_ipc_registered") or hasattr(self, "_vmm"):
+            try:
+                self.close_import()
+            except Exception:
+                pass
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
@@ -914,8 +1130,17 @@ class _HostTable:
         per_node = self.replication == EngramReplication.PER_NODE
         if per_node:
             self.group.barrier()
+        if getattr(self, "backend", "memfd") == "cuda_vmm":
+            logger.info(
+                "engram host table %s: replication=%s, CUDA HOST_NUMA VMM, logical_bytes=%d, numa=%d",
+                label,
+                self.replication,
+                self.nbytes,
+                self._vmm.numa_id,
+            )
+            return
         mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-        if not per_node and huge_kb < mapped_kb * 0.98:
+        if self.fd is None and huge_kb < mapped_kb * 0.98:
             # The loader's own reads refilled the page cache; empty it again so the
             # collapse can find contiguous memory.
             drop_checkpoint_page_cache()
@@ -928,7 +1153,7 @@ class _HostTable:
             f"({pct:.0f}%)"
         )
         if huge_kb == 0:
-            knob = "shmem_enabled" if per_node else "enabled"
+            knob = "shmem_enabled" if self.fd is not None else "enabled"
             logger.warning(
                 "%s. No huge pages: expect ~10x slower lookups (one TLB miss per row); "
                 "transparent_hugepage/%s is '%s'",
@@ -1422,6 +1647,18 @@ class EngramEmbedding(nn.Module):
         # stages (enable_scheduler_staging asserts a host_table).
         self.staged_by_scheduler = False
         config = resolve_engram_config(len(column_bounds) - 1)
+        if (
+            config.replication == EngramReplication.GROUP_SHARDS
+            or (config.lookup == EngramLookup.PEER_READ and self.tp_size > 1)
+        ) and (
+            get_model().weight_cache_mode != "off"
+            or publish_role() == "weight_cache_daemon"
+        ):
+            raise ValueError(
+                "Engram weight-cache recovery cannot reconnect peer_read or group_shards "
+                "VMM handles in the new process. Use --engram-config "
+                """'{"lookup":"all_reduce","replication":"none"}'."""
+            )
         int8_storage = storage is not None
         if int8_storage:
             if mxfp4:
@@ -1560,6 +1797,17 @@ class EngramEmbedding(nn.Module):
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
+        if torch.empty(0).is_meta:
+            # The IPC loader installs host views after the skeleton exists. Use
+            # the checkpoint's row width and dtype for both FP8 and packed MXFP4.
+            weight, scale = _table_views(
+                torch.empty(w_bytes + s_bytes, dtype=torch.uint8), n, dim, self.mxfp4
+            )
+            self.weight = nn.Parameter(weight, requires_grad=False)
+            self.scale = nn.Parameter(scale, requires_grad=False)
+            if is_cuda():
+                self._sort_host_reads = _sorted_host_reads(torch.cuda.current_device())
+            return
         self.host_table = _HostTable(
             replication,
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
