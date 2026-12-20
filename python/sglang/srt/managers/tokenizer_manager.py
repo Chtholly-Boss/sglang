@@ -5626,6 +5626,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     )
                     if dispatch_ready is not None:
                         self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+                elif (
+                    get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
+                    and not obj.is_single
+                ):
+                    # Each subrequest receives its own embeddings during tokenization.
+                    # _init_req_state has already materialized the cached obj[i].
+                    for i in range(obj.batch_size):
+                        item = obj[i]
+                        item.need_wait_for_mm_inputs = item.contains_mm_input()
             else:
                 obj.need_wait_for_mm_inputs = False
 
