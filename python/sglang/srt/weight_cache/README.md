@@ -120,9 +120,11 @@ export SGLANG_DSV4_KV_LAYOUT=v41_new
 export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=256
 export NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1
 
+# Keep the HTTP, rendezvous and derived DP-attention ports outside
+# /proc/sys/net/ipv4/ip_local_port_range on this host.
 common=(
   --model-path "$MODEL_PATH" --served-model-name deepseek-v4.1-flash
-  --host 127.0.0.1 --port 42580 --trust-remote-code --language-model-only
+  --host 127.0.0.1 --port 18580 --trust-remote-code --language-model-only
   --tp-size 4 --ep-size 4 --attn-dp-size 4 --enable-dp-lm-head
   --moe-a2a-backend megamoe --dsv4-attn-backend flashmla_mega
   --engram-config '{"lookup":"all_reduce"}'
@@ -136,13 +138,13 @@ common=(
 )
 
 python3 -m sglang.srt.weight_cache.daemon "${common[@]}" \
-  --dist-init-method tcp://127.0.0.1:42581 --timeout 1800 >"$ipc/owner.log" 2>&1 &
+  --dist-init-method tcp://127.0.0.1:18581 --timeout 1800 >"$ipc/owner.log" 2>&1 &
 owner=$!
 until [[ $(find "$ipc" -maxdepth 1 -type f -name '*.ready' | wc -l) -eq 4 ]]; do
   kill -0 "$owner"
   sleep 1
 done
-sglang serve "${common[@]}" --weight-cache-mode client --dist-init-addr 127.0.0.1:42582
+sglang serve "${common[@]}" --weight-cache-mode client --dist-init-addr 127.0.0.1:18582
 ```
 
 ## Prewarmed standby workers
