@@ -70,6 +70,45 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         payload["dsv41_preprocess_backend"] = self.preprocess_backend
         return payload
 
+    def get_mm_data(self, prompt, embeddings, **kwargs):
+        """Expand each image placeholder into the complete span returned by the encoder."""
+        ids = prompt if isinstance(prompt, list) else self._processor.encode(prompt)
+        grids = kwargs.get("img_grid_thw")
+        grids = () if grids is None else grids
+        if ids.count(self.image_token_id) != len(grids):
+            raise ValueError("V4.1 image placeholders and encoder grids must match")
+        features = embeddings.get(Modality.IMAGE)
+        rows_available = features.shape[0] if features is not None else 0
+        tokens, items = [], []
+        consumed = 0
+        for token in ids:
+            if token != self.image_token_id:
+                tokens.append(token)
+                continue
+            frames, rows, cols = map(int, grids[len(items)])
+            if frames != 1 or rows < 1 or cols < 1:
+                raise ValueError("Invalid V4.1 encoder image grid")
+            # Start, each row of features plus its newline, then end.
+            size = 2 + rows * (cols + 1)
+            end = consumed + size
+            if end > rows_available:
+                raise ValueError("Too few encoder embedding rows for the V4.1 image grid")
+            start = len(tokens)
+            tokens.extend([self.image_token_id] * size)
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(start, start + size - 1)],
+                    precomputed_embeddings=features[consumed:end],
+                )
+            )
+            consumed = end
+        if consumed != rows_available:
+            raise ValueError("Extra encoder embedding rows for V4.1 image grids")
+        return MultimodalProcessorOutput(
+            input_ids=tokens, mm_items=items, im_token_id=self.image_token_id
+        )
+
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):

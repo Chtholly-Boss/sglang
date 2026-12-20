@@ -5056,6 +5056,7 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
+        self.receives_image_embeddings = False
         if (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
@@ -5070,12 +5071,14 @@ class DeepseekV4ForCausalLM(
                     "MoE A2A requires CUDA MegaMoE"
                 )
 
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            self.receives_image_embeddings = getattr(config, "language_only", False)
+            if not self.receives_image_embeddings:
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
+                self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5310,8 +5313,11 @@ class DeepseekV4ForCausalLM(
         Scheduler hash IDs stay intact for multimodal cache keys; the language
         model uses image_token_id for Engram masking and visual MoE routing.
         """
+        has_image_inputs = getattr(self, "vision", None) is not None or getattr(
+            self, "receives_image_embeddings", False
+        )
         if (
-            getattr(self, "vision", None) is not None
+            has_image_inputs
             and not forward_batch.forward_mode.is_decode()
             and not forward_batch.forward_mode.is_target_verify()
             and forward_batch.mm_inputs is not None
@@ -5320,7 +5326,7 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if has_image_inputs and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5813,8 +5819,10 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
+                    elif (
+                        self.vision is None
+                        and not getattr(self, "receives_image_embeddings", False)
+                        and name.endswith(".gate.e_score_correction_bias_vl")
                     ):
                         skip_group = "gate.bias_vl"
                     if skip_group is not None:
