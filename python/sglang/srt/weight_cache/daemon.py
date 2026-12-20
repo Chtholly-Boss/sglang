@@ -525,6 +525,14 @@ class WeightCacheDaemon:
         if getattr(self, "config", None) and self.config.get("model_state_contract"):
             from .model_state import export_model_state, host_table_exports
 
+            if self.transport_name == VMM_FD_BACKEND and any(
+                getattr(module, "_mega_moe_weights_localized", False)
+                for module in self.model.modules()
+            ):
+                raise ValueError(
+                    "vmm_fd cannot retain MegaMoE locality-domain allocations; "
+                    "set SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE=0."
+                )
             manifest = export_model_state(self.model, state_tensors)
             host_entries, host_fds = host_table_exports(self.model, state_tensors)
             if host_entries:

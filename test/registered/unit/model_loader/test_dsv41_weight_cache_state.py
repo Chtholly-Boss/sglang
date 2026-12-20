@@ -185,6 +185,94 @@ class TestDsv41WeightCacheState(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "schema mismatch"):
                 loader._load_zero_copy_mode(config(), None, entries, None)
 
+    def test_gb300_mega_views_and_flags_survive_attachment(self):
+        def skeleton():
+            model = ToyModel()
+            layer = model.layer
+            layer.wq_b = ToyLayer()
+            layer.wq_b.weight = nn.Parameter(torch.empty(32, 64), requires_grad=False)
+            layer.wq_b.weight_scale_inv = nn.Parameter(
+                torch.empty(1, 2), requires_grad=False
+            )
+            layer.mega_wq_b_permuted = False
+            layer._mega_moe_weights_built = False
+            return model
+
+        source = skeleton()
+        layer = source.layer
+        q = layer.wq_b
+        q.quant_method.weight_block_size = [16, 32]
+        q.weight_scale_inv = nn.Parameter(torch.ones(2, 2), requires_grad=False)
+        q.weight_scale_inv.power_of_two = True
+        q.small_m_w8a16 = False
+        q.deepgemm_mxfp8_input = True
+        layer.mega_wq_b_permuted = True
+        layer._mega_moe_weights_built = True
+        layer._derived_weight_cache_error = "MegaMoE layout"
+        for label, pair_name in (("w13", "mega_l1_weights"), ("w2", "mega_l2_weights")):
+            weight = torch.empty(2, 3, 4)
+            scale = torch.arange(24, dtype=torch.int32).reshape(2, 4, 3).transpose(1, 2)
+            setattr(layer, f"{label}_weight", nn.Parameter(weight, requires_grad=False))
+            setattr(
+                layer,
+                f"mega_{label}_weight_scale_utccp",
+                nn.Parameter(scale, requires_grad=False),
+            )
+            setattr(layer, pair_name, (weight, scale))
+        tensors = {k: (v, True) for k, v in source.state_dict().items()}
+        manifest = export_model_state(source, tensors)
+        entries = {
+            k: {"tensor": t, "is_param": flag} for k, (t, flag) in tensors.items()
+        }
+        entries[STATE_ENTRY] = {"model_state": manifest}
+        loader = WeightCacheModelLoader(
+            LoadConfig(model_loader_extra_config={"dsv41_weight_cache": True})
+        )
+        loader._transport_backend = SimpleNamespace(
+            import_tensor=lambda item: item["tensor"]
+        )
+        with patch(
+            "sglang.srt.weight_cache.ipc_loader._initialize_model",
+            side_effect=lambda *args: skeleton(),
+        ):
+            restored = loader._load_zero_copy_mode(config(), None, entries, None).layer
+        self.assertTrue(restored.mega_wq_b_permuted)
+        self.assertEqual(restored.wq_b.quant_method.weight_block_size, [16, 32])
+        self.assertTrue(restored.wq_b.weight_scale_inv.power_of_two)
+        self.assertTrue(restored.wq_b.deepgemm_mxfp8_input)
+        self.assertFalse(restored.wq_b.small_m_w8a16)
+        self.assertEqual(restored._derived_weight_cache_error, "MegaMoE layout")
+        self.assertEqual(
+            restored.mega_l1_weights[0].data_ptr(), restored.w13_weight.data_ptr()
+        )
+        self.assertEqual(restored.mega_l1_weights[1].stride(), (12, 1, 3))
+
+        from sglang.srt.weight_cache.model_state import validate_mega_views
+
+        restored.mega_l2_weights = (
+            restored.w2_weight.clone(),
+            restored.mega_l2_weights[1],
+        )
+        with self.assertRaisesRegex(ValueError, "w2 weight alias"):
+            validate_mega_views(restored)
+
+    def test_stride_drift_refused_for_derived_tensor(self):
+        _, _, manifest, entries = processed_state()
+        extra = next(iter(manifest["extras"]))
+        manifest["strides"][extra] = [99]
+        loader = WeightCacheModelLoader(
+            LoadConfig(model_loader_extra_config={"dsv41_weight_cache": True})
+        )
+        loader._transport_backend = SimpleNamespace(
+            import_tensor=lambda item: item["tensor"]
+        )
+        with patch(
+            "sglang.srt.weight_cache.ipc_loader._initialize_model",
+            side_effect=lambda *args: ToyModel(),
+        ):
+            with self.assertRaisesRegex(ValueError, "stride mismatch"):
+                loader._load_zero_copy_mode(config(), None, entries, None)
+
     def test_class_drift_rejected(self):
         _, _, manifest, _ = processed_state()
         manifest["objects"]["layer"] = "wrong.Layer"

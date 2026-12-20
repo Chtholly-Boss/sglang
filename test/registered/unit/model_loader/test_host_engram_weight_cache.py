@@ -187,7 +187,14 @@ class TestHostEngramCache(CustomTestCase):
             get_context().override_server_args(
                 model_path="dummy", engram_config=config
             ),
-            get_parallel().override(tp_size=2, tp_rank=1),
+            get_parallel().override(
+                tp_size=2,
+                tp_rank=1,
+                attn_tp_size=2,
+                attn_tp_rank=1,
+                moe_tp_size=2,
+                moe_tp_rank=1,
+            ),
             patch.object(
                 _HostTable, "__init__", side_effect=AssertionError("must not allocate")
             ),
@@ -219,7 +226,14 @@ class TestHostEngramCache(CustomTestCase):
                 get_context().override_server_args(
                     weight_cache_mode="client", engram_config=config
                 ),
-                get_parallel().override(tp_size=2, tp_rank=0),
+                get_parallel().override(
+                    tp_size=2,
+                    tp_rank=0,
+                    attn_tp_size=2,
+                    attn_tp_rank=0,
+                    moe_tp_size=2,
+                    moe_tp_rank=0,
+                ),
                 patch.object(_PeerShards, "__init__", side_effect=AssertionError),
                 patch.object(_GroupShards, "__init__", side_effect=AssertionError),
                 self.assertRaisesRegex(ValueError, "cannot reconnect"),

@@ -8,6 +8,7 @@ Host Engram uses daemon-owned memfds or CUDA HOST_NUMA VMM allocations. Mutable 
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import importlib.metadata
 import json
@@ -17,12 +18,17 @@ import torch
 
 STATE_ENTRY = "__sglang_model_state__"
 TENSOR_PREFIX = "__sglang_model_tensor__/"
-CONTRACT = "deepseek_v41_post_load_v3"
+CONTRACT = "deepseek_v41_post_load_v4"
 # Post-load flags consumed by the model, rather than purely constructor flags.
 MODULE_FLAGS = (
     "ape_converted",
     "_mxfp4_backend",
     "_mega_moe_weights_built",
+    "_mega_moe_weights_localized",
+    "_derived_weight_cache_error",
+    "mega_wq_b_permuted",
+    "deepgemm_mxfp8_input",
+    "small_m_w8a16",
     "block_fp8_mxfp8_ready",
     "intermediate_size_per_partition",
     "hidden_pad",
@@ -33,7 +39,7 @@ MODULE_FLAGS = (
     "v_scale_float",
     "use_padded_loading",
 )
-PARAM_FLAGS = ("format_ue8m0",)
+PARAM_FLAGS = ("format_ue8m0", "power_of_two")
 
 
 def is_dsv41(model_config) -> bool:
@@ -76,11 +82,23 @@ def cache_config(spec, model_config, extra_config):
     config = msgspec.to_builtins(spec)
     contract = model_state_contract(model_config, extra_config)
     if contract:
-        from sglang.srt.runtime_context import get_server_args
+        from sglang.srt.runtime_context import get_exec, get_server_args
+
+        execution = get_exec()
+        engram = execution.offload.engram_config
+        text = model_config.hf_text_config
+        if getattr(text, "engram_layer_ids", ()):
+            from sglang.srt.layers.engram import resolve_engram_config
+
+            columns = (text.engram_max_ngram_size - 1) * text.engram_n_heads
+            engram = resolve_engram_config(columns)
 
         config["model_state_contract"] = contract
         config["weight_layout_hash"] = layout_fingerprint(
-            model_config, get_server_args()
+            model_config,
+            get_server_args(),
+            engram_config=engram,
+            dsv4_attn_backend=execution.kernel.dsv4_attn_backend,
         )
     return config
 
@@ -94,9 +112,20 @@ def host_table_backend(extra_config):
     return backend
 
 
-def layout_fingerprint(model_config, server_args) -> str:
+def layout_fingerprint(
+    model_config, server_args, *, engram_config=None, dsv4_attn_backend=None
+) -> str:
     """Stamp choices that change packed weights or derived model state."""
+    from sglang.srt.arg_groups.engram_config import EngramConfig
+
+    if engram_config is None:
+        engram_config = getattr(server_args, "engram_config", None)
+    if isinstance(engram_config, str):
+        engram_config = json.loads(engram_config)
+    if not isinstance(engram_config, EngramConfig):
+        engram_config = EngramConfig.from_dict(engram_config or {})
     fields = (
+        "moe_a2a_backend",
         "moe_runner_backend",
         "fp8_gemm_runner_backend",
         "fp4_gemm_runner_backend",
@@ -109,6 +138,9 @@ def layout_fingerprint(model_config, server_args) -> str:
     )
     data = {
         "contract": CONTRACT,
+        "engram": dataclasses.asdict(engram_config),
+        "dsv4_attn_backend": dsv4_attn_backend
+        or getattr(server_args, "dsv4_attn_backend", None),
         "host_backend": host_table_backend(
             getattr(server_args, "model_loader_extra_config", None)
         ),
@@ -134,6 +166,7 @@ def layout_fingerprint(model_config, server_args) -> str:
         "sglang-kernel",
         "flashinfer-python",
         "deep-gemm",
+        "sgl-deep-gemm",
         "triton",
         "tvm-ffi",
         "tilelang",
@@ -154,6 +187,8 @@ def layout_fingerprint(model_config, server_args) -> str:
         "weight_cache/ipc_loader.py",
         "model_executor/model_runner_components/load_model_utils.py",
         "models/deepseek_v4.py",
+        "models/deepseek_v4_platform_stage.py",
+        "layers/attention/deepseek_v4_mega_backend.py",
         "layers/engram.py",
         "weight_cache/transport.py",
         "weight_cache/host_vmm.py",
@@ -206,9 +241,11 @@ def export_model_state(model, state_tensors):
         "attrs": [],
         "params": {},
         "extras": {},
+        "strides": {},
     }
     for name, (tensor, is_param) in state_tensors.items():
         manifest["schema"][name] = [list(tensor.shape), str(tensor.dtype), is_param]
+        manifest["strides"][name] = list(tensor.stride())
     tensor_ids = {}
 
     def encode(value):
@@ -219,6 +256,7 @@ def export_model_state(model, state_tensors):
                 tensor_ids[id(value)] = key
                 state_tensors[key] = (value.detach(), False)
                 manifest["extras"][key] = [list(value.shape), str(value.dtype)]
+                manifest["strides"][key] = list(value.stride())
             return {"tensor": key}
         return {
             "tuple" if isinstance(value, tuple) else "list": [
@@ -301,9 +339,57 @@ def _resolve(model, path):
 def validate_model_state(model, manifest):
     if manifest.get("contract") != CONTRACT:
         raise ValueError("Missing or incompatible V4.1 post-load state contract")
+    if set(manifest["strides"]) != set(manifest["schema"]) | set(manifest["extras"]):
+        raise ValueError("V4.1 IPC stride schema does not match the exported tensors")
     for path, cls in manifest["objects"].items():
         if _class_name(_resolve(model, path)) != cls:
             raise ValueError(f"V4.1 IPC object class mismatch at {path}")
+
+
+def validate_mega_views(model):
+    """Check that the kernels read the same views the owner prepared."""
+    for module in model.modules():
+        if getattr(module, "mega_wq_b_permuted", False):
+            wq_b = module.wq_b
+            if not wq_b.quant_method.use_mxfp8:
+                block_n, block_k = wq_b.quant_method.weight_block_size
+                n, k = wq_b.weight.shape
+                if block_n != 16 or wq_b.weight_scale_inv.shape != (
+                    (n + block_n - 1) // block_n,
+                    (k + block_k - 1) // block_k,
+                ):
+                    raise ValueError("Invalid permuted FlashMLA Mega wq_b scale layout")
+        if not getattr(module, "_mega_moe_weights_built", False):
+            continue
+        for label, pair, weight, scale in (
+            (
+                "w13",
+                module.mega_l1_weights,
+                module.w13_weight,
+                module.mega_w13_weight_scale_utccp,
+            ),
+            (
+                "w2",
+                module.mega_l2_weights,
+                module.w2_weight,
+                module.mega_w2_weight_scale_utccp,
+            ),
+        ):
+            packed, kernel_scale = pair
+            if getattr(module, "_mega_moe_weights_localized", False):
+                packed = packed.transpose(0, 1)
+            for role, actual, expected in (
+                ("weight", packed, weight),
+                ("scale", kernel_scale, scale),
+            ):
+                if (
+                    actual.device != expected.device
+                    or actual.data_ptr() != expected.data_ptr()
+                    or actual.dtype != expected.dtype
+                    or actual.shape != expected.shape
+                    or actual.stride() != expected.stride()
+                ):
+                    raise ValueError(f"Invalid MegaMoE {label} {role} alias")
 
 
 def restore_model_state(model, manifest, tensors):
@@ -327,6 +413,7 @@ def restore_model_state(model, manifest, tensors):
             if flag not in PARAM_FLAGS:
                 raise ValueError(f"Unknown V4.1 parameter flag: {flag}")
             setattr(_resolve(model, name), flag, value)
+    validate_mega_views(model)
     # Bind only process-local references. Never call post_load_weights(), which
     # would transform shared scales/APE a second time and corrupt all clients.
     layers = getattr(getattr(model, "model", None), "layers", ())

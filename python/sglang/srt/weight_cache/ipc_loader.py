@@ -516,6 +516,11 @@ class WeightCacheModelLoader(BaseModelLoader):
             if name == STATE_ENTRY:
                 continue
             imported_tensor = self._transport_backend.import_tensor(entry)
+            if (
+                manifest is not None
+                and list(imported_tensor.stride()) != manifest["strides"][name]
+            ):
+                raise ValueError(f"V4.1 IPC tensor stride mismatch: {name}")
             is_param = entry.get("is_param", True)
             if name.startswith(TENSOR_PREFIX):
                 if manifest is None:
