@@ -100,6 +100,48 @@ daemon, IPC loader, model-load orchestration and weight-processing source files;
 a client rejects a cache produced by different recovery code. This intentionally
 requires a fresh daemon load after source changes.
 
+## Four GB300 GPUs with MegaMoE, FlashMLA Mega and DSPARK
+
+Run this Bash script with this patched checkout installed in the upstream
+`lmsysorg/sglang:v1.0.1-cu130` image and four GPUs visible to both processes.
+The owner retains the target through client restarts. Each DSPARK client reads
+its draft from the local checkpoint.
+Keep each local checkpoint revision in its own directory and rebuild the owner
+after a same-size in-place weight replacement because the upstream fingerprint
+only records weight filenames and sizes.
+
+```bash
+set -e
+MODEL_PATH=/path/to/local/DeepSeek-V4.1-Flash
+ipc=$(mktemp -d /tmp/sgl-wc.XXXXXXXX)
+export SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE="$ipc/{device_uuid}.sock"
+export SGLANG_WEIGHT_CACHE_READY_TEMPLATE="$ipc/{device_uuid}.ready"
+
+common=(
+  --model-path "$MODEL_PATH" --served-model-name deepseek-v4.1-flash
+  --host 127.0.0.1 --port 42580 --trust-remote-code --language-model-only
+  --tp-size 4 --ep-size 4 --attn-dp-size 4 --enable-dp-lm-head
+  --moe-a2a-backend megamoe --dsv4-attn-backend flashmla_mega
+  --engram-config '{"lookup":"all_reduce"}'
+  --speculative-algorithm DSPARK --speculative-dspark-block-size 5
+  --weight-cache-transport vmm_fd --weight-cache-timeout 1800
+  --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":4,"dsv41_weight_cache":true}'
+  --mem-fraction-static 0.80 --context-length 2048 --max-running-requests 8
+  --chunked-prefill-size 1024 --max-prefill-tokens 256 --random-seed 42
+  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled
+  --skip-server-warmup
+)
+
+python3 -m sglang.srt.weight_cache.daemon "${common[@]}" \
+  --dist-init-method tcp://127.0.0.1:42581 --timeout 1800 >"$ipc/owner.log" 2>&1 &
+owner=$!
+until [[ $(find "$ipc" -maxdepth 1 -type f -name '*.ready' | wc -l) -eq 4 ]]; do
+  kill -0 "$owner"
+  sleep 1
+done
+sglang serve "${common[@]}" --weight-cache-mode client --dist-init-addr 127.0.0.1:42582
+```
+
 ## Prewarmed standby workers
 
 `python -m sglang.srt.weight_cache.standby --config config.json` manages two
