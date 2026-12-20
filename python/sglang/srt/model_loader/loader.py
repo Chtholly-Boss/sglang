@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_server_args,
     get_spec,
+    publish_role,
 )
 from sglang.srt.utils import get_available_gpu_memory
 
@@ -371,6 +372,14 @@ def _initialize_model(
 
     model = model_class(**kwargs)
     check_stage_producers(model)
+    if publish_role() == "weight_cache_daemon":
+        from sglang.srt.weight_cache.model_state import (
+            constructor_schema,
+            recovery_enabled,
+        )
+
+        if recovery_enabled(load_config.model_loader_extra_config):
+            model._weight_cache_constructor_schema = constructor_schema(model)
     return model
 
 

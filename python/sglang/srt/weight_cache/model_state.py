@@ -18,7 +18,7 @@ import torch
 
 STATE_ENTRY = "__sglang_model_state__"
 TENSOR_PREFIX = "__sglang_model_tensor__/"
-CONTRACT = "deepseek_v41_post_load_v4"
+CONTRACT = "deepseek_v41_post_load_v5"
 # Post-load flags consumed by the model, rather than purely constructor flags.
 MODULE_FLAGS = (
     "ape_converted",
@@ -186,6 +186,7 @@ def layout_fingerprint(
         "weight_cache/daemon.py",
         "weight_cache/ipc_loader.py",
         "model_executor/model_runner_components/load_model_utils.py",
+        "model_loader/loader.py",
         "models/deepseek_v4.py",
         "models/deepseek_v4_platform_stage.py",
         "layers/attention/deepseek_v4_mega_backend.py",
@@ -227,7 +228,39 @@ def _class_name(obj):
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def export_model_state(model, state_tensors):
+def constructor_schema(model):
+    """Describe registrations without retaining storage during checkpoint loading."""
+    return {
+        name: [list(t.shape), str(t.dtype), is_param, list(t.stride())]
+        for is_param, tensors in (
+            (True, model.named_parameters(remove_duplicate=False)),
+            (False, model.named_buffers(remove_duplicate=False)),
+        )
+        for name, t in tensors
+    }
+
+
+def _check_fixed_weight_layout(model, changes):
+    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
+    from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    modules = dict(model.named_modules(remove_duplicate=False))
+    for name in changes:
+        path, _, leaf = name.rpartition(".")
+        if leaf != "weight":
+            continue
+        owner = modules.get(path)
+        if isinstance(
+            owner, (torch.nn.Embedding, torch.nn.LayerNorm, torch.nn.RMSNorm, RMSNorm)
+        ) or (
+            isinstance(owner, VocabParallelEmbedding)
+            and isinstance(owner.quant_method, UnquantizedEmbeddingMethod)
+        ):
+            raise ValueError(f"V4.1 IPC immutable weight layout changed: {name}")
+
+
+def export_model_state(model, state_tensors, before=None):
     """Capture derived tensor references and metadata after weight transforms.
 
     This runs before any request/KV initialization. Module registries and
@@ -246,6 +279,20 @@ def export_model_state(model, state_tensors):
     for name, (tensor, is_param) in state_tensors.items():
         manifest["schema"][name] = [list(tensor.shape), str(tensor.dtype), is_param]
         manifest["strides"][name] = list(tensor.stride())
+    post = {
+        name: [*spec, manifest["strides"][name]]
+        for name, spec in manifest["schema"].items()
+    }
+    if before is None:
+        before = constructor_schema(model)
+    # Most slots keep their original layout. Only a real post-load change or
+    # added/removed registration needs a second schema on the wire.
+    manifest["constructor_changes"] = {
+        name: before.get(name)
+        for name in before.keys() | post.keys()
+        if before.get(name) != post.get(name)
+    }
+    _check_fixed_weight_layout(model, manifest["constructor_changes"])
     tensor_ids = {}
 
     def encode(value):
@@ -344,6 +391,23 @@ def validate_model_state(model, manifest):
     for path, cls in manifest["objects"].items():
         if _class_name(_resolve(model, path)) != cls:
             raise ValueError(f"V4.1 IPC object class mismatch at {path}")
+
+
+def validate_constructor_schema(model, manifest):
+    post = manifest["schema"]
+    strides = manifest["strides"]
+    before = {name: [*spec, strides[name]] for name, spec in post.items()}
+    changes = manifest["constructor_changes"]
+    _check_fixed_weight_layout(model, changes)
+    for name, original in changes.items():
+        if original is None:
+            del before[name]  # created by the owner's post-load processing
+        else:
+            before[name] = original
+    current = constructor_schema(model)
+    for name in current.keys() | before.keys():
+        if current.get(name) != before.get(name):
+            raise ValueError(f"V4.1 IPC constructor schema mismatch: {name}")
 
 
 def validate_mega_views(model):

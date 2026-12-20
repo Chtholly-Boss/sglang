@@ -533,7 +533,9 @@ class WeightCacheDaemon:
                     "vmm_fd cannot retain MegaMoE locality-domain allocations; "
                     "set SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE=0."
                 )
-            manifest = export_model_state(self.model, state_tensors)
+            manifest = export_model_state(
+                self.model, state_tensors, self.model._weight_cache_constructor_schema
+            )
             host_entries, host_fds = host_table_exports(self.model, state_tensors)
             if host_entries:
                 self.transport_backend.configure_host_table_exports(

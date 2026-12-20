@@ -14,6 +14,7 @@ from sglang.srt.weight_cache.model_state import (
     CONTRACT,
     STATE_ENTRY,
     TENSOR_PREFIX,
+    constructor_schema,
     export_model_state,
     model_state_contract,
     restore_model_state,
@@ -49,6 +50,7 @@ def config():
 
 def processed_state():
     model = ToyModel()
+    before = constructor_schema(model)
     # Post-loading transformed shape/dtype differs from the constructor.
     model.layer.weight = nn.Parameter(
         torch.arange(8).reshape(2, 4).to(torch.int8), requires_grad=False
@@ -61,7 +63,7 @@ def processed_state():
     model.layer.ape_converted = True
     model.layer.quant_method.use_mxfp8 = True
     tensors = {k: (v, True) for k, v in model.state_dict().items()}
-    manifest = export_model_state(model, tensors)
+    manifest = export_model_state(model, tensors, before)
     entries = {k: {"tensor": v, "is_param": kind} for k, (v, kind) in tensors.items()}
     entries[STATE_ENTRY] = {"model_state": manifest}
     return model, tensors, manifest, entries
@@ -199,6 +201,7 @@ class TestDsv41WeightCacheState(CustomTestCase):
             return model
 
         source = skeleton()
+        before = constructor_schema(source)
         layer = source.layer
         q = layer.wq_b
         q.quant_method.weight_block_size = [16, 32]
@@ -220,7 +223,7 @@ class TestDsv41WeightCacheState(CustomTestCase):
             )
             setattr(layer, pair_name, (weight, scale))
         tensors = {k: (v, True) for k, v in source.state_dict().items()}
-        manifest = export_model_state(source, tensors)
+        manifest = export_model_state(source, tensors, before)
         entries = {
             k: {"tensor": t, "is_param": flag} for k, (t, flag) in tensors.items()
         }
@@ -271,6 +274,90 @@ class TestDsv41WeightCacheState(CustomTestCase):
             side_effect=lambda *args: ToyModel(),
         ):
             with self.assertRaisesRegex(ValueError, "stride mismatch"):
+                loader._load_zero_copy_mode(config(), None, entries, None)
+
+    def test_consistent_but_wrong_unprocessed_tensor_rejected_before_attach(self):
+        source = ToyModel()
+        original = source.layer.weight
+        for changed, kind in (
+            (torch.empty(4, 2), True),
+            (torch.empty_like(original, dtype=torch.float16), True),
+            (torch.empty(4, 2).T, True),
+            (original, False),
+        ):
+            with self.subTest(shape=changed.shape, dtype=changed.dtype, kind=kind):
+                tensors = {k: (t, True) for k, t in source.state_dict().items()}
+                manifest = export_model_state(
+                    source, tensors, constructor_schema(source)
+                )
+                name = "layer.weight"
+                # Metadata and transferred tensor agree; the client model disagrees.
+                manifest["schema"][name] = [
+                    list(changed.shape),
+                    str(changed.dtype),
+                    kind,
+                ]
+                manifest["strides"][name] = list(changed.stride())
+                tensors[name] = (changed, kind)
+                entries = {
+                    k: {"tensor": t, "is_param": flag}
+                    for k, (t, flag) in tensors.items()
+                }
+                entries[STATE_ENTRY] = {"model_state": manifest}
+                loader = WeightCacheModelLoader(
+                    LoadConfig(model_loader_extra_config={"dsv41_weight_cache": True})
+                )
+                loader._transport_backend = SimpleNamespace(
+                    import_tensor=lambda _: self.fail("unexpected attachment")
+                )
+                with patch(
+                    "sglang.srt.weight_cache.ipc_loader._initialize_model",
+                    side_effect=lambda *args: ToyModel(),
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "constructor schema mismatch: layer.weight"
+                    ):
+                        loader._load_zero_copy_mode(config(), None, entries, None)
+
+    def test_known_fixed_weights_cannot_claim_post_load_geometry_changes(self):
+        for source in (nn.Embedding(4, 2), nn.RMSNorm(3), nn.LayerNorm(3)):
+            with self.subTest(module=type(source).__name__):
+                before = constructor_schema(source)
+                source.weight = nn.Parameter(torch.empty(1))
+                tensors = {k: (t, True) for k, t in source.state_dict().items()}
+                with self.assertRaisesRegex(
+                    ValueError, "immutable weight layout changed"
+                ):
+                    export_model_state(source, tensors, before)
+
+    def test_tied_parameter_keeps_identity_and_rejects_split_storage(self):
+        def skeleton():
+            model = ToyModel()
+            model.out = nn.Module()
+            model.out.weight = model.layer.weight
+            return model
+
+        source = skeleton()
+        tensors = {k: (t, True) for k, t in source.state_dict().items()}
+        manifest = export_model_state(source, tensors, constructor_schema(source))
+        entries = {
+            k: {"tensor": t, "is_param": flag} for k, (t, flag) in tensors.items()
+        }
+        entries[STATE_ENTRY] = {"model_state": manifest}
+        loader = WeightCacheModelLoader(
+            LoadConfig(model_loader_extra_config={"dsv41_weight_cache": True})
+        )
+        loader._transport_backend = SimpleNamespace(
+            import_tensor=lambda entry: entry["tensor"]
+        )
+        with patch(
+            "sglang.srt.weight_cache.ipc_loader._initialize_model",
+            side_effect=lambda *args: skeleton(),
+        ):
+            client = loader._load_zero_copy_mode(config(), None, entries, None)
+            self.assertIs(client.layer.weight, client.out.weight)
+            entries["out.weight"]["tensor"] = entries["out.weight"]["tensor"].clone()
+            with self.assertRaisesRegex(ValueError, "tied parameter view mismatch"):
                 loader._load_zero_copy_mode(config(), None, entries, None)
 
     def test_class_drift_rejected(self):

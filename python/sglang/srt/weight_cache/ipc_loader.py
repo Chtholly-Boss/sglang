@@ -463,6 +463,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             STATE_ENTRY,
             TENSOR_PREFIX,
             model_state_contract,
+            validate_constructor_schema,
             validate_model_state,
         )
 
@@ -475,6 +476,7 @@ class WeightCacheModelLoader(BaseModelLoader):
             raise ValueError("IPC cache is missing the required model post-load state")
         if manifest is not None:
             validate_model_state(model, manifest)
+            validate_constructor_schema(model, manifest)
             expected = set(manifest["schema"]) | set(manifest["extras"]) | {STATE_ENTRY}
             if set(entries) != expected:
                 raise ValueError(
@@ -496,6 +498,7 @@ class WeightCacheModelLoader(BaseModelLoader):
         }
         attached_ties = {}
         tied_slots = {}
+        manifest_ties = {}
 
         imported_refs = []
         extra_tensors = {}
@@ -572,8 +575,19 @@ class WeightCacheModelLoader(BaseModelLoader):
                     original_id,
                     tensor.untyped_storage()._cdata,
                     tensor.storage_offset(),
+                    tensor.shape,
                     tensor.stride(),
+                    tensor.dtype,
                 )
+                if manifest is not None:
+                    # The V4.1 constructor describes ties across distinct modules too.
+                    first_name, first_key = manifest_ties.setdefault(
+                        original_id, (name, key)
+                    )
+                    if not is_param or first_key != key:
+                        raise ValueError(
+                            f"V4.1 IPC tied parameter view mismatch: {name} ({first_name})"
+                        )
                 module_path, _, leaf = name.rpartition(".")
                 slot = (id(model.get_submodule(module_path)), leaf)
                 first_name, first_key, first_is_param = tied_slots.setdefault(
