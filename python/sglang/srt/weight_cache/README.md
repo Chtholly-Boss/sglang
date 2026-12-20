@@ -58,7 +58,7 @@ export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash
 
 common=(
   --model-path "$MODEL_PATH" --trust-remote-code
-  --tp 4 --attn-dp-size 1 --ep-size 1
+  --tp-size 4 --attn-dp-size 1 --ep-size 1
   --engram-config '{"placement":"cpu","replication":"none","lookup":"all_reduce"}'
   --moe-a2a-backend none --moe-runner-backend flashinfer_mxfp4
   --attention-backend dsv4
@@ -67,17 +67,17 @@ common=(
   --context-length 4096 --max-total-tokens 8192 --max-running-requests 4
   --chunked-prefill-size 4096 --max-prefill-tokens 4096
   --mem-fraction-static 0.65 --random-seed 42
-  --disable-cuda-graph --disable-prefill-cuda-graph --disable-overlap-schedule
+  --disable-decode-cuda-graph --disable-prefill-cuda-graph --disable-overlap-schedule
 )
 # Terminal 1: load and retain the processed model.
 python -m sglang.srt.weight_cache.daemon "${common[@]}"
 # Terminal 2: import resident weights; wait for the daemon to be ready first.
-python -m sglang.launch_server "${common[@]}" \
+sglang serve "${common[@]}" \
   --weight-cache-mode client --host 127.0.0.1 --port 22941 --nccl-port 22942
 ```
 
-These commands describe the tested configuration; capacity and backend support
-must be checked for your hardware. For GPU-resident Engram on this recovery path, choose
+This example uses the v1.0.1 CLI for the TP4 host-table setup. For GPU-resident
+Engram on this recovery path, choose
 `--engram-config '{"placement":"gpu","lookup":"all_reduce"}'`. Select `"dsv41_host_table_backend":"memfd"` for the comparison
 backend. The opt-in `dsv41_weight_cache` flag is required for V4.1 IPC recovery.
 
@@ -106,7 +106,9 @@ requires a fresh daemon load after source changes.
 independent client process groups. A worker becomes ready only after HTTP health
 and a generation warmup. It promotes an already ready worker after active-worker
 failure and replenishes the failed worker in the background. Manage the weight
-daemon separately.
+daemon separately. The gateway sends its own HTTP health and generation warmup
+requests without an Authorization header. A worker that requires an API key for
+`/generate` will fail the standby warmup.
 
 A configuration has two `workers`, each with a distinct `name`, loopback HTTP
 `url`, and a `command` argument list that launches its client server. Optional
@@ -124,9 +126,10 @@ only one worker remains available while the standby is rebuilding.
 
 ## Validation and limitations
 
-The experiment used four NVIDIA L20D GPUs, TP4/EP1/attention-DP1,
-DeepSeek-V4.1-Flash native FP8 dense/FP4 expert weights, context 4096 and a maximum
-of four requests. CUDA Graph and overlap were disabled.
+The measurements below come from the original experiment on four NVIDIA L20D
+GPUs, using TP4/EP1/attention-DP1, DeepSeek-V4.1-Flash native FP8 dense/FP4
+expert weights, context 4096 and a maximum of four requests. CUDA Graph and
+overlap were disabled. [Upstream experiment](https://github.com/sgl-project/sglang/pull/44241)
 
 ### Engram in GPU memory
 
