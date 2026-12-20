@@ -5,6 +5,7 @@ import base64
 import io
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 from PIL import Image
@@ -17,6 +18,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     prepare_image_gpu,
 )
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.deepseek_v41 import DeepseekV41ImageProcessor
 from sglang.srt.parser.deepseek_recipe_renderer import IMAGE_TOKEN, DeepSeekRecipe
 from sglang.srt.runtime_context import publish, reset_context
@@ -107,6 +109,56 @@ class TestDeepseekV41ImageResize(CustomTestCase):
                 torch.testing.assert_close(
                     materialize_image_gpu(pixels, plan), expected, rtol=0, atol=3 / 256
                 )
+
+
+class TestDeepseekV41ExternalEncoder(CustomTestCase):
+    def setUp(self):
+        self.processor = object.__new__(DeepseekV41ImageProcessor)
+        self.processor.image_token_id = 129264
+        self.ids = [7, 129264, 8, 129264, 9]
+        self.processor._processor = Mock()
+        self.processor._processor.encode.return_value = self.ids
+        self.grids = torch.tensor([[1, 2, 3], [1, 3, 1]])
+        self.features = torch.arange(18 * 4).reshape(18, 4)
+
+    def test_two_images_keep_delimiters_offsets_and_embedding_order(self):
+        for prompt in (self.ids, "first image then second image"):
+            with self.subTest(prompt=prompt):
+                output = self.processor.get_validated_mm_data(
+                    prompt, {Modality.IMAGE: self.features}, img_grid_thw=self.grids
+                )
+                self.assertEqual(output.im_token_id, 129264)
+                self.assertEqual(
+                    output.input_ids, [7] + [129264] * 10 + [8] + [129264] * 8 + [9]
+                )
+                first, second = output.mm_items
+                self.assertEqual(first.offsets, [(1, 10)])
+                self.assertEqual(second.offsets, [(12, 19)])
+                self.assertIs(first.modality, Modality.IMAGE)
+                self.assertIs(second.modality, Modality.IMAGE)
+                torch.testing.assert_close(
+                    first.precomputed_embeddings, self.features[:10]
+                )
+                torch.testing.assert_close(
+                    second.precomputed_embeddings, self.features[10:]
+                )
+        self.processor._processor.encode.assert_called_once_with(
+            "first image then second image"
+        )
+
+    def test_invalid_encoder_image_layout_is_rejected(self):
+        for grids, features, error in (
+            (self.grids[:1], self.features, "placeholders"),
+            ([[2, 2, 3], [1, 3, 1]], self.features, "Invalid"),
+            ([[1, 0, 3], [1, 3, 1]], self.features, "Invalid"),
+            (self.grids, self.features[:-1], "Too few"),
+            (self.grids, torch.cat([self.features, self.features[:1]]), "Extra"),
+        ):
+            with self.subTest(grids=grids, rows=features.shape[0]):
+                with self.assertRaisesRegex(ValueError, error):
+                    self.processor.get_validated_mm_data(
+                        self.ids, {Modality.IMAGE: features}, img_grid_thw=grids
+                    )
 
 
 class TestDeepseekV41ImageProcessor(CustomTestCase):

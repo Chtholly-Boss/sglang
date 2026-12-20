@@ -385,7 +385,23 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
-    if (cfg.encoder_only or cfg.language_only) and model_arch not in [
+    if (
+        (cfg.encoder_only or cfg.language_only)
+        and model_arch == "DeepseekV4ForCausalLM"
+        and getattr(hf_config, "model_type", None) == "deepseek_v41"
+        and getattr(hf_config, "vision_n_layers", 0) > 0
+    ):
+        if (
+            not cfg.language_only
+            or getattr(hf_config, "language_model_only", False)
+            or cfg.encoder_transfer_backend != "zmq_to_tokenizer"
+        ):
+            raise ValueError(
+                "DeepSeek V4.1 supports receiving image embeddings from a compatible "
+                "external encoder with --language-only --encoder-transfer-backend "
+                "zmq_to_tokenizer."
+            )
+    elif (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",
         "Qwen2_5_VLForConditionalGeneration",

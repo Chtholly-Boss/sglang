@@ -1485,6 +1485,58 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
 
 
+class TestDeepseekV41EncoderArgs(CustomTestCase):
+    def test_only_vision_language_worker_can_receive_over_zmq_to_tokenizer(self):
+        for overrides, vision_layers, language_model_only, error in (
+            ({}, 24, False, None),
+            (
+                {"language_only": False, "encoder_only": True},
+                24,
+                False,
+                "external encoder",
+            ),
+            (
+                {"encoder_transfer_backend": "zmq_to_scheduler"},
+                24,
+                False,
+                "zmq_to_tokenizer",
+            ),
+            ({"enable_adaptive_dispatch_to_encoder": True}, 24, False, "adaptive"),
+            ({}, 0, False, "not supported"),
+            ({}, 24, True, "external encoder"),
+        ):
+            with self.subTest(
+                overrides=overrides, depth=vision_layers, text=language_model_only
+            ):
+                args = dict(
+                    language_only=True,
+                    encoder_transfer_backend="zmq_to_tokenizer",
+                    encoder_urls=["http://encoder"],
+                )
+                args.update(overrides)
+                server_args = ServerArgs(model_path="dummy", **args)
+                config = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["DeepseekV4ForCausalLM"],
+                        model_type="deepseek_v41",
+                        vision_n_layers=vision_layers,
+                        language_model_only=language_model_only,
+                    )
+                )
+                with patch.object(
+                    pd_disaggregation_hook, "model_config_of", return_value=config
+                ):
+                    if error is None:
+                        pd_disaggregation_hook.handle_encoder_disaggregation(
+                            server_args
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, error):
+                            pd_disaggregation_hook.handle_encoder_disaggregation(
+                                server_args
+                            )
+
+
 class TestMultimodalFeatureTransport(CustomTestCase):
     @staticmethod
     def _set_model_type(server_args, *, is_multimodal):

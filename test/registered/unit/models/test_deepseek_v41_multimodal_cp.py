@@ -359,6 +359,29 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         self.assertTrue(torch.equal(self.ids, self.original))
         self.assertIs(result, self.batch.mm_input_embeds)
 
+    def test_external_encoder_remaps_hashes_and_consumes_embeddings_only_on_extend(
+        self,
+    ):
+        self.model.vision = None
+        self.model.receives_image_embeddings = True
+        ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
+            self.model, self.ids, self.batch
+        )
+        self.assertEqual(ids.tolist(), [7, IMAGE_ID, IMAGE_ID, 9, 10])
+        self.assertIs(embeds, self.embeds)
+        self.model._prepare_mm_embeddings.assert_called_once_with(self.ids, self.batch)
+        torch.testing.assert_close(self.ids, self.original)
+
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            with self.subTest(mode=mode):
+                self.batch.forward_mode = mode
+                result, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
+                    self.model, ids, self.batch
+                )
+                self.assertIs(result, ids)
+                self.assertIsNone(embeds)
+        self.assertEqual(self.model._prepare_mm_embeddings.call_count, 1)
+
     def test_cp_runner_prepares_before_sharding_and_uses_model_ids_for_logits(self):
         normalized = torch.tensor([7, 129264, 129264, 9, 10])
         self.batch.positions = torch.arange(5)
