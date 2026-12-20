@@ -116,6 +116,9 @@ MODEL_PATH=/path/to/local/DeepSeek-V4.1-Flash
 ipc=$(mktemp -d /tmp/sgl-wc.XXXXXXXX)
 export SGLANG_WEIGHT_CACHE_SOCKET_TEMPLATE="$ipc/{device_uuid}.sock"
 export SGLANG_WEIGHT_CACHE_READY_TEMPLATE="$ipc/{device_uuid}.ready"
+export SGLANG_DSV4_KV_LAYOUT=v41_new
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=256
+export NCCL_MNNVL_ENABLE=1 NCCL_CUMEM_ENABLE=1
 
 common=(
   --model-path "$MODEL_PATH" --served-model-name deepseek-v4.1-flash
