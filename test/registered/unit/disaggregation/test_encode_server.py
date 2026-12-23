@@ -46,6 +46,24 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestEncoderDPErrorHandling(CustomTestCase):
+    def test_encode_returns_worker_error_even_with_empty_message(self):
+        """A worker timeout can have an empty message and still needs an HTTP error."""
+        from sglang.srt.disaggregation.encoder import http_server
+
+        dispatcher = Mock(
+            dispatch=AsyncMock(return_value={"_error": "", "_error_code": 504})
+        )
+        request = {
+            "req_id": "req",
+            "modality": "image",
+            "mm_items": ["x"],
+            "num_parts": 1,
+            "part_idx": 0,
+        }
+        with patch.object(http_server, "dp_dispatcher", dispatcher):
+            response = asyncio.run(http_server.handle_encode_request(request))
+        self.assertEqual(response.status_code, 504)
+
     @staticmethod
     async def _run_registration_error(error):
         encoder = SimpleNamespace(
@@ -115,6 +133,169 @@ class TestEncoderDPErrorHandling(CustomTestCase):
                     await listener
 
             self.assertEqual(future.result(), valid)
+
+        asyncio.run(run())
+
+
+class TestEncoderDPHealth(CustomTestCase):
+    def test_slow_rank_does_not_block_health_or_other_probes(self):
+        """One blocked send must not delay HTTP or prevent other ranks probing."""
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run():
+            dispatcher = DPDispatcher(2, [0, 1], [], None, [])
+            replies = asyncio.Queue()
+            blocked = asyncio.Event()
+            second_probe = asyncio.Event()
+            attempts = [0, 0]
+
+            async def send(rank, payload):
+                attempts[rank] += 1
+                request = unwrap_from_pickle(payload)
+                if rank == 0:
+                    blocked.set()
+                    await asyncio.Event().wait()
+                if attempts[rank] == 2:
+                    second_probe.set()
+                replies.put_nowait({**request, "content": True})
+
+            async def recv(_):
+                return await replies.get()
+
+            with (
+                patch.object(http_server, "dp_dispatcher", dispatcher),
+                patch.object(encoder_runtime, "async_sock_send", send),
+                patch.object(encoder_runtime, "async_sock_recv", recv),
+                patch.object(
+                    encoder_runtime, "ENCODER_HEALTH_INTERVAL", 0, create=True
+                ),
+            ):
+                dispatcher.start()
+                try:
+                    health = await asyncio.wait_for(http_server.health_generate(), 1)
+                    self.assertEqual(health.status_code, 503)
+                    await asyncio.wait_for(blocked.wait(), 1)
+                    await asyncio.wait_for(second_probe.wait(), 1)
+                    # A real encode can complete while a probe is still pending.
+                    await self._reply(dispatcher, replies, 0, "encode")
+                    health = await asyncio.wait_for(http_server.health_generate(), 1)
+                    self.assertEqual(health.status_code, 200)
+                    self.assertEqual(attempts[0], 1)
+                    dispatcher._dead_ranks.add(1)
+                    self.assertFalse(dispatcher.is_healthy())
+                    dispatcher._dead_ranks.clear()
+                    dispatcher._listener_failed = True
+                    self.assertFalse(dispatcher.is_healthy())
+                finally:
+                    tasks = list(dispatcher.background_tasks)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                self.assertFalse(dispatcher.req_id_to_rank)
+                self.assertEqual(dispatcher.pending_counts, [0, 0])
+
+        asyncio.run(run())
+
+    def test_probe_timeout_retires_the_previous_request_before_retry(self):
+        """A stalled send must not leak pending requests across probe attempts."""
+
+        async def run():
+            dispatcher = DPDispatcher(1, [0], [], None, [])
+            requests = []
+            retried = asyncio.Event()
+
+            async def send(_, payload):
+                requests.append(unwrap_from_pickle(payload)["req_id"])
+                if len(requests) == 2:
+                    retried.set()
+                await asyncio.Event().wait()
+
+            with (
+                patch.object(encoder_runtime, "async_sock_send", send),
+                patch.object(encoder_runtime, "ENCODER_HEALTH_INTERVAL", 0),
+                patch.object(encoder_runtime, "ENCODER_HEALTH_TIMEOUT", 0.02),
+            ):
+                task = asyncio.create_task(dispatcher._health_monitor(0))
+                try:
+                    await asyncio.wait_for(retried.wait(), 1)
+                    self.assertNotIn(requests[0], dispatcher.req_id_to_rank)
+                    self.assertNotIn(requests[0], dispatcher.pending_futures[0])
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self.assertFalse(dispatcher.req_id_to_rank)
+                self.assertEqual(dispatcher.pending_counts, [0])
+
+        asyncio.run(run())
+
+    @staticmethod
+    async def _reply(dispatcher, replies, rank, kind, **fields):
+        rid = f"test-{rank}"
+        future = asyncio.get_running_loop().create_future()
+        dispatcher.req_id_to_rank[rid] = rank
+        dispatcher.pending_futures[rank][rid] = future
+        replies.put_nowait({"req_id": rid, "_dp_type": kind, **fields})
+        await asyncio.wait_for(future, 1)
+
+    def test_only_successful_work_refreshes_each_rank(self):
+        """An empty error message or a skipped GPU probe cannot hide a stall."""
+
+        async def run():
+            dispatcher = DPDispatcher(2, [], [], None, [])
+            replies = asyncio.Queue()
+            clock = Mock()
+            clock.monotonic.return_value = 100.0
+            enc = Mock(
+                encode_dispatch_lock=asyncio.Lock(),
+                release_request=AsyncMock(),
+                encode=AsyncMock(return_value=(None, None, None, None, None)),
+            )
+            enc.has_pending_embeddings.return_value = False
+
+            async def recv(_):
+                return await replies.get()
+
+            async def probe():
+                result = await encoder_runtime._dp_worker_health_encode(enc)
+                await self._reply(
+                    dispatcher, replies, 0, "health_encode", content=result
+                )
+
+            with (
+                patch.object(encoder_runtime, "async_sock_recv", recv),
+                patch.object(encoder_runtime, "time", clock),
+            ):
+                listener = asyncio.create_task(dispatcher._result_listener())
+                try:
+                    await probe()
+                    self.assertFalse(dispatcher.is_healthy())
+                    await self._reply(dispatcher, replies, 1, "encode")
+                    self.assertTrue(dispatcher.is_healthy())
+                    clock.monotonic.return_value += 20
+                    enc.has_pending_embeddings.return_value = True
+                    await probe()
+                    enc.encode.assert_awaited_once()
+                    self.assertTrue(dispatcher.is_healthy())
+                    clock.monotonic.return_value += 11
+                    await self._reply(dispatcher, replies, 1, "encode")
+                    self.assertFalse(dispatcher.is_healthy())
+                    await self._reply(dispatcher, replies, 0, "encode", _error="")
+                    self.assertFalse(dispatcher.is_healthy())
+                    await self._reply(dispatcher, replies, 0, "encode")
+                    self.assertTrue(dispatcher.is_healthy())
+                    await self._reply(
+                        dispatcher, replies, 0, "health_encode", _error=""
+                    )
+                    self.assertFalse(dispatcher.is_healthy())
+                    enc.has_pending_embeddings.return_value = False
+                    await probe()
+                    self.assertTrue(dispatcher.is_healthy())
+                    enc.encode.return_value = (0, 0, 0, "", 500)
+                    with self.assertRaises(MMError):
+                        await encoder_runtime._dp_worker_health_encode(enc)
+                finally:
+                    listener.cancel()
+                    await asyncio.gather(listener, return_exceptions=True)
 
         asyncio.run(run())
 

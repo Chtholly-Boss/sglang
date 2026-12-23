@@ -26,6 +26,7 @@ from fastapi.responses import Response
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.encoder.runtime import (
+    ENCODER_HEALTH_TIMEOUT,
     MINIMUM_PNG_PICTURE_BASE64,
     DPDispatcher,
     EncoderRuntime,
@@ -64,7 +65,7 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
 
-HEALTH_CHECK_TIMEOUT = 30
+HEALTH_CHECK_TIMEOUT = ENCODER_HEALTH_TIMEOUT
 
 # Minimal WAV: 16kHz mono 16-bit PCM, 160 samples (0.01s) of silence
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
@@ -307,7 +308,7 @@ async def handle_encode_request(request: dict):
                 status_code=int(e.code),
                 content={"status": "error", "message": str(e), "req_id": req_id},
             )
-        if result.get("_error"):
+        if "_error" in result:
             error_type = result.get("_error_type", "")
             # `or` (not `dict.get(key, default)`) so explicit None falls back too.
             status_code = result.get("_error_code") or (
@@ -541,27 +542,12 @@ async def handle_scheduler_receive_url_request(request: dict):
 async def health_generate():
     """
     Health check endpoint for the encoder server.
-    Performs a dummy encode to verify the encoder is functional.
+    DP workers run functional probes in the background. A local encoder
+    performs its probe on demand.
     Returns 200 if the encoder is healthy, 503 otherwise.
     """
     if dp_dispatcher is not None:
-        # Strict: any dead (exited) rank fails health → orchestrator restarts.
-        if not dp_dispatcher.all_ranks_alive:
-            return Response(status_code=503)
-        # Process-liveness (proc.sentinel) can't see a worker that's alive but
-        # wedged (hung GPU / NCCL deadlock / stalled ZMQ). Probe every rank with
-        # a tiny dummy encode; each worker runs it only when idle and otherwise
-        # reports healthy at once, keeping the probe off the GPU under load.
-        try:
-            results = await dp_dispatcher.broadcast(
-                {"_dp_type": "health_encode"},
-                timeout=HEALTH_CHECK_TIMEOUT,
-            )
-        except MMError:
-            return Response(status_code=503)
-        if any(r.get("_error") for r in results):
-            return Response(status_code=503)
-        return Response(status_code=200)
+        return Response(status_code=200 if dp_dispatcher.is_healthy() else 503)
     if encoder is None:
         return Response(status_code=503)
 

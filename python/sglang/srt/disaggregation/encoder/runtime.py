@@ -65,6 +65,10 @@ from sglang.srt.utils.network import NetworkAddress, get_free_port, get_zmq_sock
 
 logger = logging.getLogger(__name__)
 
+# Functional probes run outside the HTTP request's short liveness budget.
+ENCODER_HEALTH_TIMEOUT = 30.0
+ENCODER_HEALTH_INTERVAL = 5.0
+
 
 class PendingRequest:
     __slots__ = ("request", "future", "submit_time")
@@ -458,6 +462,7 @@ class DPDispatcher:
         self._pending_send_at: Dict[str, float] = {}
         # Set when _result_listener gives up; makes alive_ranks report empty.
         self._listener_failed = False
+        self._health_last_success: List[Optional[float]] = [None] * dp_size
         # The event loop only keeps weak references to tasks, so the long-lived
         # loops and fire-and-forget notifications need a strong reference.
         self.background_tasks: Set[asyncio.Task] = set()
@@ -504,6 +509,7 @@ class DPDispatcher:
             self._result_listener(),
             self._worker_watchdog(),
             self._cleanup_stale_mappings(),
+            *(self._health_monitor(rank) for rank in range(self.dp_size)),
         ):
             task = asyncio.create_task(coro)
             self.background_tasks.add(task)
@@ -912,6 +918,38 @@ class DPDispatcher:
                 self._drop_pending_and_mapping(rank, req_id)
             raise
 
+    def is_healthy(self) -> bool:
+        """Read per-rank progress without queueing behind GPU work."""
+        now = time.monotonic()
+        return self.all_ranks_alive and all(
+            stamp is not None and now - stamp <= ENCODER_HEALTH_TIMEOUT
+            for stamp in self._health_last_success
+        )
+
+    async def _probe_rank(self, rank: int) -> None:
+        req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+        request = {"req_id": req_id, "_dp_type": "health_encode"}
+        future = asyncio.get_running_loop().create_future()
+        self.pending_futures[rank][req_id] = future
+        self.req_id_to_rank[req_id] = rank
+        try:
+            await async_sock_send(self.dispatch_sockets[rank], wrap_as_pickle(request))
+            await future
+        finally:
+            self._drop_pending_and_mapping(rank, req_id)
+
+    async def _health_monitor(self, rank: int) -> None:
+        # Bound both send and reply. A stuck rank must not delay probes on
+        # other ranks or invalidate successful encodes that finished meanwhile.
+        while not self._listener_failed and rank not in self._dead_ranks:
+            try:
+                await asyncio.wait_for(self._probe_rank(rank), ENCODER_HEALTH_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.warning("Encoder DP rank %d health probe timed out", rank)
+            except Exception:
+                logger.exception("Encoder DP rank %d health probe failed", rank)
+            await asyncio.sleep(ENCODER_HEALTH_INTERVAL)
+
     async def _worker_watchdog(self) -> None:
         # proc.sentinel becomes readable on process exit; fail this rank's
         # pending futures so awaiters don't hang on a dead worker.
@@ -1023,6 +1061,13 @@ class DPDispatcher:
                     f"req_id={req_id}, dp_type={dp_type}, key={key}, dropping"
                 )
                 continue
+            if dp_type == "encode" and "_error" not in msg:
+                self._health_last_success[rank] = time.monotonic()
+            elif dp_type == "health_encode":
+                if "_error" in msg:
+                    self._health_last_success[rank] = None
+                elif msg.get("content") is True:
+                    self._health_last_success[rank] = time.monotonic()
             future = self.pending_futures[rank].pop(key)
             self._update_pending_gauge()
             # Each decoder TP rank sends against the same req_id, so dropping the
@@ -1329,7 +1374,7 @@ async def execute_encode_pipeline(
         raise
 
     nbytes, embedding_len, embedding_dim, error_msg, error_code = result
-    if error_msg:
+    if error_msg is not None:
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
         error_published = await _publish_pipeline_error(req_id, error_msg)
         if backend == "mooncake":
@@ -1383,7 +1428,7 @@ async def execute_encode_pipeline(
     return content
 
 
-async def _dp_worker_health_encode(enc: MMEncoder) -> None:
+async def _dp_worker_health_encode(enc: MMEncoder) -> bool:
     """Functional health probe run on a DP worker.
 
     Process-liveness (proc.sentinel) can't see a worker that's alive but
@@ -1391,7 +1436,8 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
     When idle, run a tiny dummy encode to exercise the VIT forward and surface
     those stalls. No prefill destination: the embedding is discarded, mirroring
     the non-DP /health path. Raises on encode failure so the worker envelope
-    carries ``_error`` back to the dispatcher.
+    carries ``_error`` back to the dispatcher. Return False when a busy worker
+    skips the probe. Only completed work should refresh its health in that case.
     """
     if enc.supports_modality(Modality.IMAGE):
         mm_items = [f"data:image/png;base64,{MINIMUM_PNG_PICTURE_BASE64}"]
@@ -1401,7 +1447,7 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
         modality = Modality.AUDIO
     else:
         # No processor → can't functionally probe; liveness alone is healthy.
-        return None
+        return True
 
     # uuid keeps rids unique across workers; a bare time.time() can collide.
     req_id = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
@@ -1409,7 +1455,7 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
         async with enc.encode_dispatch_lock:
             # Traffic may have started while the probe waited for the lock.
             if enc.has_pending_embeddings():
-                return None
+                return False
             _, _, _, error_msg, error_code = await enc.encode(
                 mm_items=mm_items,
                 modality=modality,
@@ -1421,8 +1467,9 @@ async def _dp_worker_health_encode(enc: MMEncoder) -> None:
         # Never leave the dummy embedding sitting in the send map.
         await enc.release_request(req_id)
 
-    if error_msg:
+    if error_msg is not None:
         raise MMError(error_msg, code=error_code or HTTPStatus.INTERNAL_SERVER_ERROR)
+    return True
 
 
 async def _dp_worker_handle_profile(

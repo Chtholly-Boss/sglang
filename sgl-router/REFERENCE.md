@@ -343,6 +343,39 @@ at startup. The cap does not change the native gRPC server's inbound message
 limit (half of the 64 MiB engine channel), or the 32 MiB cap on a buffered
 non-streaming Anthropic Messages reply.
 
+#### Matching the limit at an aiohttp gateway
+
+When a gateway buffers requests in front of the router, either process can
+return HTTP 413. For a 100 MiB limit, give both processes the same environment
+setting before starting them.
+
+```bash
+export SGLANG_ROUTER_MAX_BODY_BYTES=$((100 * 1024 * 1024))
+```
+
+The router reads this variable directly. In an aiohttp gateway that uses
+`await request.read()`, pass the same byte count to the application. Reject
+zero at startup because aiohttp treats zero as unlimited.
+
+```python
+import os
+
+from aiohttp import web
+
+value = os.environ["SGLANG_ROUTER_MAX_BODY_BYTES"]
+if not (value.isascii() and value.isdecimal() and int(value) > 0):
+    raise ValueError("Expected a positive request body limit in bytes")
+app = web.Application(
+    client_max_size=int(value), handler_args={"auto_decompress": False}
+)
+```
+
+The limit applies to the whole serialized request, including JSON and base64
+overhead. Check any CDN or proxy limits separately. For a boundary check, send
+the same JSON padded with trailing spaces through the gateway and directly to
+the router. A 99 MiB body should reach request validation and a 101 MiB body
+should return HTTP 413 with the setting above.
+
 ### Engines with `--api-key`
 
 The router reads each worker's `/server_info` and `/model_info` to learn its
